@@ -5,17 +5,18 @@ extern crate lapack_src;
 #[cfg(target_os = "linux")]
 extern crate openblas_src;
 
-use rand::{Rng, SeedableRng};
-use rand_chacha::ChaCha8Rng;
-use rand_distr::StandardNormal;
 use rlst::{dense::array::DynArray, dot_blas, EvaluateArray};
+use rsrs_samples::{generate_real, GeneratorSpec, TestDistribution, TestFamily};
 use rsrs_core::{
-    configuration::MatrixSymmetry,
+    configuration::{MatrixSymmetry, PivotMethod, SamplingConfiguration, TileSchedulingPolicy},
     elementary_factor::FactorMode,
     interpolative_decomposition::IdMethod,
     regularized_least_squares::{Regularization, RegularizedLeastSquaresMethod},
     sampled_id::{InMemorySampleProvider, SampleBlock, ZMode},
     sampled_multilevel::{SampledCyclePlan, SampledMultilevelFactorization},
+    sampled_options::{
+        ExtractionOptions, NullificationMethod, PivotOptions, SampledFactorizationOptions,
+    },
     scheduling::FactorizationPlan,
 };
 use std::time::Instant;
@@ -94,12 +95,15 @@ fn level(boxes_per_axis: usize) -> Vec<SampledCyclePlan> {
 }
 
 fn samples(matrix: &DynArray<f64, 2>) -> InMemorySampleProvider<f64> {
+    let generator = GeneratorSpec::new(
+        0x5253_5253_5041_0001,
+        TestFamily::Y,
+        TestDistribution::Gaussian,
+    );
+    let values = generate_real(&generator, 0, SAMPLE_ROWS, DIM).unwrap();
     let mut y_test = DynArray::<f64, 2>::from_shape([SAMPLE_ROWS, DIM]);
-    let mut y_rng = ChaCha8Rng::seed_from_u64(0x5253_5253_5041_0001);
-    for row in 0..SAMPLE_ROWS {
-        for column in 0..DIM {
-            y_test[[row, column]] = y_rng.sample(StandardNormal);
-        }
+    for (index, value) in values.into_iter().enumerate() {
+        y_test[[index / DIM, index % DIM]] = value;
     }
     let transpose = matrix.r().transpose().eval();
     let y_sketch = dot_blas!(y_test.r(), transpose.r());
@@ -165,7 +169,7 @@ fn main() {
     );
 
     let start = Instant::now();
-    let provider = samples(&matrix);
+    let provider = samples(&matrix).into_owned();
     println!("sampling_seconds={:.6}", start.elapsed().as_secs_f64());
     let rayon_threads = std::env::var("RAYON_NUM_THREADS")
         .ok()
@@ -179,19 +183,69 @@ fn main() {
             .map(|level| level.batches.len())
             .collect::<Vec<_>>()
     );
+    let policy = match std::env::var("TILE_POLICY").as_deref() {
+        Ok("memory_first") => TileSchedulingPolicy::MemoryFirst,
+        _ => TileSchedulingPolicy::ParallelismFirst,
+    };
+    let snapshot_tile_columns = std::env::var("TILE_COLUMNS")
+        .ok()
+        .and_then(|v| v.parse().ok());
+    let memory_fraction = std::env::var("TILE_MEMORY_FRACTION")
+        .ok()
+        .and_then(|v| v.parse().ok());
+    let reuse_worker_workspaces = std::env::var("REUSE_WORKSPACES")
+        .map(|value| value != "0" && value != "false")
+        .unwrap_or(true);
+    let sampling = SamplingConfiguration {
+        maximum_batch_workspace_fraction: memory_fraction,
+        ..SamplingConfiguration::default()
+    };
+    let regularization = Regularization {
+        mode: rsrs_core::regularized_least_squares::RegularizationMode::Scaled,
+        relative: 1.0e-16,
+        absolute_floor: 0.0,
+    };
+    let extraction = ExtractionOptions {
+        solver: RegularizedLeastSquaresMethod::Cholesky,
+        regularization,
+    };
+    let options = SampledFactorizationOptions {
+        nullification: NullificationMethod::Projection {
+            solver: RegularizedLeastSquaresMethod::Cholesky,
+            regularization,
+        },
+        near_extraction: extraction,
+        diagonal_extraction: extraction,
+        near_pivot: PivotOptions {
+            method: PivotMethod::Lu,
+            shift: 0.0,
+        },
+        diagonal_pivot: PivotOptions {
+            method: PivotMethod::Lu,
+            shift: 0.0,
+        },
+        snapshot_tile_columns,
+        maximum_batch_workspace_bytes: sampling.effective_maximum_batch_workspace_bytes(),
+        tile_scheduling_policy: policy,
+        reuse_worker_workspaces,
+        rayon_threads_by_level: std::env::var("RSRS_RAYON_SCHEDULE")
+            .ok()
+            .map(|value| {
+                value
+                    .split(',')
+                    .map(|part| part.trim().parse().expect("invalid RSRS_RAYON_SCHEDULE"))
+                    .collect()
+            }),
+    };
+    println!("tile_policy={policy:?} tile_columns={snapshot_tile_columns:?} memory_fraction={memory_fraction:?} memory_bytes={:?} reuse_workspaces={reuse_worker_workspaces} rayon_schedule={:?}", options.maximum_batch_workspace_bytes, options.rayon_threads_by_level);
     let start = Instant::now();
     let (factors, report) =
-        SampledMultilevelFactorization::factorize_planned_with_report_and_symmetry(
+        SampledMultilevelFactorization::factorize_planned_with_report_and_options(
             &provider,
             SAMPLE_ROWS,
             &plan,
             IdMethod::Rrqr,
-            Regularization {
-                mode: rsrs_core::regularized_least_squares::RegularizationMode::Scaled,
-                relative: 1.0e-16,
-                absolute_floor: 0.0,
-            },
-            RegularizedLeastSquaresMethod::Cholesky,
+            options,
             rayon_threads,
             MatrixSymmetry::Symmetric,
         )
@@ -202,6 +256,18 @@ fn main() {
         report.used_sample_rows,
         factors.cycles().len(),
         factors.active_indices().len()
+    );
+    let batches = &report.batches;
+    println!(
+        "peak_resident_bytes={} id_tiles={} near_tiles={} id_waves={} near_waves={} max_concurrent_tiles={} max_snapshot_bytes={} max_snapshot_columns={}",
+        report.peak_resident_memory_bytes,
+        batches.iter().map(|b| b.id_snapshot_tiles).sum::<usize>(),
+        batches.iter().map(|b| b.near_snapshot_tiles).sum::<usize>(),
+        batches.iter().map(|b| b.id_snapshot_waves).sum::<usize>(),
+        batches.iter().map(|b| b.near_snapshot_waves).sum::<usize>(),
+        batches.iter().map(|b| b.maximum_concurrent_snapshot_tiles).max().unwrap_or(0),
+        batches.iter().map(|b| b.maximum_concurrent_snapshot_bytes).max().unwrap_or(0),
+        batches.iter().map(|b| b.maximum_snapshot_columns).max().unwrap_or(0),
     );
 
     let mut rhs = DynArray::<f64, 2>::from_shape([DIM, 1]);

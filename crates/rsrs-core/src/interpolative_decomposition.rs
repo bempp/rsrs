@@ -11,6 +11,7 @@ use rlst::{
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum IdRankSelection<Real> {
     Tolerance(Real),
+    FrobeniusTolerance(Real),
     Fixed(usize),
     ToleranceWithMinimumRank {
         tolerance: Real,
@@ -26,6 +27,9 @@ impl<Real> From<IdRankSelection<Real>> for RankSelection<Real> {
     fn from(value: IdRankSelection<Real>) -> Self {
         match value {
             IdRankSelection::Tolerance(tolerance) => Self::Tolerance { tolerance },
+            IdRankSelection::FrobeniusTolerance(tolerance) => {
+                Self::FrobeniusTolerance { tolerance }
+            }
             IdRankSelection::Fixed(rank) => Self::Fixed { rank },
             IdRankSelection::ToleranceWithMinimumRank {
                 tolerance,

@@ -12,6 +12,8 @@ from ._bempp_rsrs import (
     RsrsFactorsF64 as _NativeRsrsFactorsF64,
     RsrsSessionC64 as _NativeRsrsSessionC64,
     RsrsSessionF64 as _NativeRsrsSessionF64,
+    generate_test_entries,
+    generate_test_rows,
 )
 
 
@@ -90,4 +92,11 @@ class RsrsSessionC64(_Session):
     _factors_type = RsrsFactorsC64
 
 
-__all__ = ["RsrsSessionF64", "RsrsSessionC64", "RsrsFactorsF64", "RsrsFactorsC64"]
+__all__ = [
+    "RsrsSessionF64",
+    "RsrsSessionC64",
+    "RsrsFactorsF64",
+    "RsrsFactorsC64",
+    "generate_test_rows",
+    "generate_test_entries",
+]

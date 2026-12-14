@@ -1,8 +1,14 @@
 use num::{Float, One, Zero};
 use rlst::{
     base_types::{RlstResult, TransMode, UpLo},
-    dense::{array::DynArray, linalg::lapack::interpolative_decomposition::MatrixId},
-    dot_blas, CholeskySolve, EvaluateArray, Gemm, Lu, SingularValueDecomposition,
+    dense::{
+        array::DynArray,
+        linalg::lapack::{
+            cholesky::CholeskyDecomposition, interpolative_decomposition::MatrixId,
+            lu::LuDecomposition,
+        },
+    },
+    Gemm, HermitianRankK, MultIntoResize, SingularValueDecomposition,
 };
 use serde::{Deserialize, Serialize};
 
@@ -62,6 +68,96 @@ pub struct RegularizedLeastSquaresReport<Real> {
     pub normal_diagonal_scale: Real,
 }
 
+/// Reusable temporary storage for the normal-equation least-squares path.
+///
+/// Keeping one instance per Rayon worker mirrors historical RSRS and avoids
+/// repeatedly allocating the two largest dense work arrays for every box.
+pub struct RegularizedLeastSquaresWorkspace<Item: MatrixId + Gemm> {
+    normal: DynArray<Item, 2>,
+    projected_rhs: DynArray<Item, 2>,
+    product: DynArray<Item, 2>,
+    /// Reusable gathered panels owned by the same Rayon worker as the
+    /// least-squares workspace. Sampled ID and near extraction need two
+    /// gathered inputs concurrently, then no longer need either once the
+    /// solve/projection has completed.
+    panel_a: DynArray<Item, 2>,
+    panel_b: DynArray<Item, 2>,
+    /// Candidate panel handed between sampled ID calls. Unlike the two local
+    /// extraction panels, this is checked out for the complete ID and returned
+    /// immediately after the decomposition has retained its permutation and
+    /// interpolation matrix.
+    candidate: DynArray<Item, 2>,
+    last_report: Option<RegularizedLeastSquaresReport<Item::Real>>,
+}
+
+impl<Item: MatrixId + Gemm> Default for RegularizedLeastSquaresWorkspace<Item> {
+    fn default() -> Self {
+        Self {
+            normal: DynArray::from_shape([0, 0]),
+            projected_rhs: DynArray::from_shape([0, 0]),
+            product: DynArray::from_shape([0, 0]),
+            panel_a: DynArray::from_shape([0, 0]),
+            panel_b: DynArray::from_shape([0, 0]),
+            candidate: DynArray::from_shape([0, 0]),
+            last_report: None,
+        }
+    }
+}
+
+impl<Item: MatrixId + Gemm> RegularizedLeastSquaresWorkspace<Item> {
+    fn take_resized_panel(storage: &mut DynArray<Item, 2>, shape: [usize; 2]) -> DynArray<Item, 2> {
+        let mut panel = std::mem::replace(storage, DynArray::from_shape([0, 0]));
+        panel.resize_in_place(shape);
+        panel
+    }
+
+    /// Check out the first gathered-panel buffer. It must be returned with
+    /// [`Self::recycle_panel_a`] after the operation using it has completed.
+    pub(crate) fn take_panel_a(&mut self, shape: [usize; 2]) -> DynArray<Item, 2> {
+        Self::take_resized_panel(&mut self.panel_a, shape)
+    }
+
+    pub(crate) fn recycle_panel_a(&mut self, panel: DynArray<Item, 2>) {
+        self.panel_a = panel;
+    }
+
+    /// Check out the second gathered-panel buffer. Keeping two buffers avoids
+    /// an allocation for both A and B in each local least-squares problem.
+    pub(crate) fn take_panel_b(&mut self, shape: [usize; 2]) -> DynArray<Item, 2> {
+        Self::take_resized_panel(&mut self.panel_b, shape)
+    }
+
+    pub(crate) fn recycle_panel_b(&mut self, panel: DynArray<Item, 2>) {
+        self.panel_b = panel;
+    }
+
+    pub(crate) fn take_candidate(&mut self, shape: [usize; 2]) -> DynArray<Item, 2> {
+        Self::take_resized_panel(&mut self.candidate, shape)
+    }
+
+    pub(crate) fn recycle_candidate(&mut self, candidate: DynArray<Item, 2>) {
+        self.candidate = candidate;
+    }
+
+    /// Compute `left * right` into worker-local reusable storage.
+    pub fn product(
+        &mut self,
+        left: &DynArray<Item, 2>,
+        right: &DynArray<Item, 2>,
+    ) -> &DynArray<Item, 2> {
+        self.product = std::mem::replace(&mut self.product, DynArray::from_shape([0, 0]))
+            .mult_into_resize(
+                TransMode::NoTrans,
+                TransMode::NoTrans,
+                Item::one(),
+                left.r(),
+                right.r(),
+                Item::zero(),
+            );
+        &self.product
+    }
+}
+
 /// Solve `(A^H A + lambda I) X = A^H B`.
 ///
 /// `lambda` follows the selected policy. In particular, [`RegularizationMode::None`]
@@ -73,14 +169,252 @@ pub fn solve_regularized_least_squares<Item>(
     method: RegularizedLeastSquaresMethod,
 ) -> RlstResult<(DynArray<Item, 2>, RegularizedLeastSquaresReport<Item::Real>)>
 where
-    Item: MatrixId + Gemm,
+    Item: MatrixId + Gemm + HermitianRankK,
+    Item::Real: Into<Item>,
+{
+    solve_regularized_least_squares_with_workspace(
+        a,
+        rhs,
+        regularization,
+        method,
+        &mut RegularizedLeastSquaresWorkspace::default(),
+    )
+}
+
+/// Workspace-reusing variant of [`solve_regularized_least_squares`].
+pub fn solve_regularized_least_squares_with_workspace<Item>(
+    a: &DynArray<Item, 2>,
+    rhs: &DynArray<Item, 2>,
+    regularization: Regularization<Item::Real>,
+    method: RegularizedLeastSquaresMethod,
+    workspace: &mut RegularizedLeastSquaresWorkspace<Item>,
+) -> RlstResult<(DynArray<Item, 2>, RegularizedLeastSquaresReport<Item::Real>)>
+where
+    Item: MatrixId + Gemm + HermitianRankK,
+    Item::Real: Into<Item>,
+{
+    solve_regularized_least_squares_into_workspace(a, rhs, regularization, method, workspace)?;
+    Ok((
+        DynArray::new_from(&workspace.projected_rhs),
+        workspace
+            .last_report
+            .expect("a successful least-squares solve stores a report"),
+    ))
+}
+
+/// Apply the regularized least-squares projection
+/// `rhs <- rhs - A (A^H A + lambda I)^{-1} A^H rhs` in place.
+///
+/// Unlike the coefficient-returning interface, this path retains the solved
+/// coefficients and product in worker-local storage and therefore avoids both
+/// temporary output copies.
+pub fn project_regularized_least_squares_with_workspace<Item>(
+    a: &DynArray<Item, 2>,
+    rhs: &mut DynArray<Item, 2>,
+    regularization: Regularization<Item::Real>,
+    method: RegularizedLeastSquaresMethod,
+    workspace: &mut RegularizedLeastSquaresWorkspace<Item>,
+) -> RlstResult<RegularizedLeastSquaresReport<Item::Real>>
+where
+    Item: MatrixId + Gemm + HermitianRankK,
+    Item::Real: Into<Item>,
+{
+    solve_regularized_least_squares_into_workspace(a, rhs, regularization, method, workspace)?;
+    workspace.product = std::mem::replace(&mut workspace.product, DynArray::from_shape([0, 0]))
+        .mult_into_resize(
+            TransMode::NoTrans,
+            TransMode::NoTrans,
+            Item::one(),
+            a.r(),
+            workspace.projected_rhs.r(),
+            Item::zero(),
+        );
+    for column in 0..rhs.shape()[1] {
+        for row in 0..rhs.shape()[0] {
+            rhs[[row, column]] -= workspace.product[[row, column]];
+        }
+    }
+    Ok(workspace
+        .last_report
+        .expect("a successful least-squares projection stores a report"))
+}
+
+/// Apply the same projection as
+/// [`project_regularized_least_squares_with_workspace`] to a contiguous row
+/// range of a column-major owned matrix. This lets nonsymmetric sampled ID
+/// nullify the Y and Z halves of its final concatenated candidate directly,
+/// without materializing either half as an independent dense array.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn project_regularized_least_squares_row_block_with_workspace<Item>(
+    a: &DynArray<Item, 2>,
+    rhs: &mut DynArray<Item, 2>,
+    first_row: usize,
+    rows: usize,
+    regularization: Regularization<Item::Real>,
+    method: RegularizedLeastSquaresMethod,
+    workspace: &mut RegularizedLeastSquaresWorkspace<Item>,
+) -> RlstResult<RegularizedLeastSquaresReport<Item::Real>>
+where
+    Item: MatrixId + Gemm + HermitianRankK,
+    Item::Real: Into<Item>,
+{
+    assert_eq!(a.shape()[0], rows, "A and RHS row counts must agree");
+    assert!(first_row.saturating_add(rows) <= rhs.shape()[0]);
+
+    // The pseudoinverse interface currently consumes an owned RHS. Keep the
+    // uncommon SVD projection correct while LU/Cholesky use the allocation-
+    // free strided path below.
+    if method == RegularizedLeastSquaresMethod::Svd {
+        let mut block = workspace.take_panel_b([rows, rhs.shape()[1]]);
+        for column in 0..rhs.shape()[1] {
+            for row in 0..rows {
+                block[[row, column]] = rhs[[first_row + row, column]];
+            }
+        }
+        let result = project_regularized_least_squares_with_workspace(
+            a,
+            &mut block,
+            regularization,
+            method,
+            workspace,
+        );
+        if result.is_ok() {
+            for column in 0..rhs.shape()[1] {
+                for row in 0..rows {
+                    rhs[[first_row + row, column]] = block[[row, column]];
+                }
+            }
+        }
+        workspace.recycle_panel_b(block);
+        return result;
+    }
+
+    let columns = a.shape()[1];
+    let rhs_columns = rhs.shape()[1];
+    workspace
+        .projected_rhs
+        .resize_in_place([columns, rhs_columns]);
+    let rhs_leading_dimension = rhs.shape()[0];
+    let rhs_span = if rhs_columns == 0 {
+        0
+    } else {
+        (rhs_columns - 1) * rhs_leading_dimension + rows
+    };
+    Item::gemm(
+        TransMode::ConjTrans,
+        TransMode::NoTrans,
+        columns,
+        rhs_columns,
+        rows,
+        Item::one(),
+        a.data().expect("owned arrays have contiguous storage"),
+        1,
+        rows,
+        &rhs.data().expect("owned arrays have contiguous storage")[first_row..first_row + rhs_span],
+        1,
+        rhs_leading_dimension,
+        Item::zero(),
+        workspace
+            .projected_rhs
+            .data_mut()
+            .expect("owned arrays have contiguous storage"),
+        1,
+        columns,
+    );
+    solve_normal_equations_with_projected_rhs(a, regularization, method, workspace)?;
+    workspace.product = std::mem::replace(&mut workspace.product, DynArray::from_shape([0, 0]))
+        .mult_into_resize(
+            TransMode::NoTrans,
+            TransMode::NoTrans,
+            Item::one(),
+            a.r(),
+            workspace.projected_rhs.r(),
+            Item::zero(),
+        );
+    for column in 0..rhs_columns {
+        for row in 0..rows {
+            rhs[[first_row + row, column]] -= workspace.product[[row, column]];
+        }
+    }
+    Ok(workspace
+        .last_report
+        .expect("a successful least-squares projection stores a report"))
+}
+
+fn solve_regularized_least_squares_into_workspace<Item>(
+    a: &DynArray<Item, 2>,
+    rhs: &DynArray<Item, 2>,
+    regularization: Regularization<Item::Real>,
+    method: RegularizedLeastSquaresMethod,
+    workspace: &mut RegularizedLeastSquaresWorkspace<Item>,
+) -> RlstResult<()>
+where
+    Item: MatrixId + Gemm + HermitianRankK,
     Item::Real: Into<Item>,
 {
     let [rows, columns] = a.shape();
     assert_eq!(rhs.shape()[0], rows, "A and RHS row counts must agree");
-    let ah = a.r().conj().transpose().eval();
-    let mut normal = dot_blas!(ah.r(), a.r());
-    let projected_rhs = dot_blas!(ah.r(), rhs.r());
+
+    // The direct SVD path acts on A itself. Building A^H A and A^H rhs first
+    // would square the work and allocate a normal matrix that is never used.
+    if method == RegularizedLeastSquaresMethod::Svd {
+        let diagonal_scale = maximum_column_squared_norm(a);
+        let (numerical_floor, effective) =
+            regularization_values(diagonal_scale, columns, regularization);
+        let tolerance = regularization.relative.max(Item::Real::epsilon());
+        workspace.projected_rhs = a.pseudo_inverse(None, Some(tolerance))?.apply(rhs);
+        workspace.last_report = Some(RegularizedLeastSquaresReport {
+            requested_relative: regularization.relative,
+            requested_absolute_floor: regularization.absolute_floor,
+            numerical_floor,
+            effective_regularization: effective,
+            normal_diagonal_scale: diagonal_scale,
+        });
+        return Ok(());
+    }
+
+    workspace.projected_rhs =
+        std::mem::replace(&mut workspace.projected_rhs, DynArray::from_shape([0, 0]))
+            .mult_into_resize(
+                TransMode::ConjTrans,
+                TransMode::NoTrans,
+                Item::one(),
+                a.r(),
+                rhs.r(),
+                Item::zero(),
+            );
+    solve_normal_equations_with_projected_rhs(a, regularization, method, workspace)
+}
+
+fn solve_normal_equations_with_projected_rhs<Item>(
+    a: &DynArray<Item, 2>,
+    regularization: Regularization<Item::Real>,
+    method: RegularizedLeastSquaresMethod,
+    workspace: &mut RegularizedLeastSquaresWorkspace<Item>,
+) -> RlstResult<()>
+where
+    Item: MatrixId + Gemm + HermitianRankK,
+    Item::Real: Into<Item>,
+{
+    let [rows, columns] = a.shape();
+    debug_assert_ne!(method, RegularizedLeastSquaresMethod::Svd);
+    workspace.normal.resize_in_place([columns, columns]);
+    Item::hermitian_rank_k(
+        UpLo::Upper,
+        TransMode::ConjTrans,
+        columns,
+        rows,
+        Item::Real::one(),
+        a.data().expect("owned arrays have contiguous storage"),
+        rows,
+        Item::Real::zero(),
+        workspace
+            .normal
+            .data_mut()
+            .expect("owned arrays have contiguous storage"),
+        columns,
+    );
+    let normal = &mut workspace.normal;
 
     let mut diagonal_scale = Item::Real::zero();
     for index in 0..columns {
@@ -90,19 +424,79 @@ where
     // matrices still receive a useful numerical floor.  Historical LuLstSq
     // did not: every positive diagonal scale was used verbatim, with one only
     // as the fallback for an exactly zero normal matrix.
-    let scaled_scale = diagonal_scale.max(Item::Real::one());
-    let historical_scale = if diagonal_scale > Item::Real::zero() {
+    let (numerical_floor, effective) =
+        regularization_values(diagonal_scale, columns, regularization);
+    for index in 0..columns {
+        normal[[index, index]] = normal[[index, index]].add_real(effective);
+    }
+
+    match method {
+        RegularizedLeastSquaresMethod::Lu => {
+            // HERK/SYRK only forms the requested triangle. Pivoted LU reads
+            // the complete matrix, so mirror the upper triangle once.
+            for column in 0..columns {
+                for row in column + 1..columns {
+                    normal[[row, column]] = normal[[column, row]].conj();
+                }
+            }
+            let owned = std::mem::replace(normal, DynArray::from_shape([0, 0]));
+            let factors = LuDecomposition::from_owned(owned)?;
+            factors.solve_in_place(TransMode::NoTrans, &mut workspace.projected_rhs)?;
+            let (packed, _) = factors.into_parts();
+            workspace.normal = packed;
+        }
+        RegularizedLeastSquaresMethod::Cholesky => {
+            let owned = std::mem::replace(normal, DynArray::from_shape([0, 0]));
+            let factors = CholeskyDecomposition::from_owned_packed(owned, UpLo::Upper)?;
+            factors.solve_in_place(&mut workspace.projected_rhs)?;
+            workspace.normal = factors.into_factor();
+        }
+        RegularizedLeastSquaresMethod::Svd => unreachable!("SVD returned before normal equations"),
+    }
+    workspace.last_report = Some(RegularizedLeastSquaresReport {
+        requested_relative: regularization.relative,
+        requested_absolute_floor: regularization.absolute_floor,
+        numerical_floor,
+        effective_regularization: effective,
+        normal_diagonal_scale: diagonal_scale,
+    });
+    Ok(())
+}
+
+fn maximum_column_squared_norm<Item>(a: &DynArray<Item, 2>) -> Item::Real
+where
+    Item: MatrixId + Gemm,
+{
+    let [rows, columns] = a.shape();
+    let mut maximum = Item::Real::zero();
+    for column in 0..columns {
+        let mut squared_norm = Item::Real::zero();
+        for row in 0..rows {
+            let magnitude = a[[row, column]].abs();
+            squared_norm += magnitude * magnitude;
+        }
+        maximum = maximum.max(squared_norm);
+    }
+    maximum
+}
+
+fn regularization_values<Real: Float>(
+    diagonal_scale: Real,
+    columns: usize,
+    regularization: Regularization<Real>,
+) -> (Real, Real) {
+    let scaled_scale = diagonal_scale.max(Real::one());
+    let historical_scale = if diagonal_scale > Real::zero() {
         diagonal_scale
     } else {
-        Item::Real::one()
+        Real::one()
     };
-    let (_requested_relative, numerical_floor, effective) = match regularization.mode {
-        RegularizationMode::None => (Item::Real::zero(), Item::Real::zero(), Item::Real::zero()),
+    match regularization.mode {
+        RegularizationMode::None => (Real::zero(), Real::zero()),
         RegularizationMode::Scaled => {
             let requested = regularization.relative * diagonal_scale;
-            let floor = Item::Real::epsilon() * Item::real(columns.max(1)) * scaled_scale;
+            let floor = Real::epsilon() * Real::from(columns.max(1)).unwrap() * scaled_scale;
             (
-                requested,
                 floor,
                 requested.max(regularization.absolute_floor).max(floor),
             )
@@ -110,40 +504,13 @@ where
         RegularizationMode::Historical => {
             let requested =
                 regularization.relative.abs() * regularization.relative.abs() * historical_scale;
-            let floor = Item::Real::epsilon() * historical_scale;
+            let floor = Real::epsilon() * historical_scale;
             (
-                requested,
                 floor,
                 requested.max(regularization.absolute_floor).max(floor),
             )
         }
-    };
-    for index in 0..columns {
-        normal[[index, index]] = normal[[index, index]].add_real(effective);
     }
-
-    let solution = match method {
-        RegularizedLeastSquaresMethod::Lu => {
-            normal.lu()?.solve(TransMode::NoTrans, &projected_rhs)?
-        }
-        RegularizedLeastSquaresMethod::Cholesky => {
-            normal.cholesky_solve(UpLo::Upper, &projected_rhs)?
-        }
-        RegularizedLeastSquaresMethod::Svd => {
-            let tolerance = regularization.relative.max(Item::Real::epsilon());
-            a.pseudo_inverse(None, Some(tolerance))?.apply(rhs)
-        }
-    };
-    Ok((
-        solution,
-        RegularizedLeastSquaresReport {
-            requested_relative: regularization.relative,
-            requested_absolute_floor: regularization.absolute_floor,
-            numerical_floor,
-            effective_regularization: effective,
-            normal_diagonal_scale: diagonal_scale,
-        },
-    ))
 }
 
 #[cfg(test)]
@@ -269,5 +636,133 @@ mod tests {
     fn svd_real_and_complex() {
         check_real(RegularizedLeastSquaresMethod::Svd);
         check_complex(RegularizedLeastSquaresMethod::Svd);
+    }
+
+    #[test]
+    fn fused_projection_matches_explicit_projection_for_every_solver() {
+        let mut a = DynArray::<c64, 2>::from_shape([12, 4]);
+        let mut rhs = DynArray::<c64, 2>::from_shape([12, 3]);
+        a.fill_from_seed_normally_distributed(31);
+        rhs.fill_from_seed_normally_distributed(32);
+        let regularization = Regularization {
+            mode: RegularizationMode::Scaled,
+            relative: 1.0e-10,
+            absolute_floor: 0.0,
+        };
+
+        for method in [
+            RegularizedLeastSquaresMethod::Lu,
+            RegularizedLeastSquaresMethod::Cholesky,
+            RegularizedLeastSquaresMethod::Svd,
+        ] {
+            let (coefficients, expected_report) =
+                solve_regularized_least_squares(&a, &rhs, regularization, method).unwrap();
+            let projected = dot_blas!(a.r(), coefficients.r());
+            let mut expected = DynArray::new_from(&rhs);
+            for column in 0..expected.shape()[1] {
+                for row in 0..expected.shape()[0] {
+                    expected[[row, column]] -= projected[[row, column]];
+                }
+            }
+
+            let mut actual = DynArray::new_from(&rhs);
+            let actual_report = project_regularized_least_squares_with_workspace(
+                &a,
+                &mut actual,
+                regularization,
+                method,
+                &mut RegularizedLeastSquaresWorkspace::default(),
+            )
+            .unwrap();
+            rlst::assert_array_relative_eq!(actual, expected, 2.0e-10);
+            assert_eq!(actual_report, expected_report);
+        }
+    }
+
+    #[test]
+    fn row_block_projection_matches_owned_projection_for_every_solver() {
+        let mut a = DynArray::<c64, 2>::from_shape([12, 4]);
+        let mut rhs = DynArray::<c64, 2>::from_shape([12, 3]);
+        a.fill_from_seed_normally_distributed(41);
+        rhs.fill_from_seed_normally_distributed(42);
+        let regularization = Regularization {
+            mode: RegularizationMode::Scaled,
+            relative: 1.0e-10,
+            absolute_floor: 0.0,
+        };
+
+        for method in [
+            RegularizedLeastSquaresMethod::Lu,
+            RegularizedLeastSquaresMethod::Cholesky,
+            RegularizedLeastSquaresMethod::Svd,
+        ] {
+            let mut expected = DynArray::new_from(&rhs);
+            let expected_report = project_regularized_least_squares_with_workspace(
+                &a,
+                &mut expected,
+                regularization,
+                method,
+                &mut RegularizedLeastSquaresWorkspace::default(),
+            )
+            .unwrap();
+
+            let first_row = 5;
+            let mut combined = DynArray::<c64, 2>::from_shape([24, 3]);
+            combined.fill_from_seed_normally_distributed(43);
+            for column in 0..rhs.shape()[1] {
+                for row in 0..rhs.shape()[0] {
+                    combined[[first_row + row, column]] = rhs[[row, column]];
+                }
+            }
+            let actual_report = project_regularized_least_squares_row_block_with_workspace(
+                &a,
+                &mut combined,
+                first_row,
+                rhs.shape()[0],
+                regularization,
+                method,
+                &mut RegularizedLeastSquaresWorkspace::default(),
+            )
+            .unwrap();
+            for column in 0..rhs.shape()[1] {
+                for row in 0..rhs.shape()[0] {
+                    assert!(
+                        (combined[[first_row + row, column]] - expected[[row, column]]).norm()
+                            <= 2.0e-10
+                    );
+                }
+            }
+            assert_eq!(actual_report, expected_report);
+        }
+    }
+
+    #[test]
+    fn gathered_panel_storage_is_reused_by_a_worker() {
+        let mut workspace = RegularizedLeastSquaresWorkspace::<f64>::default();
+        let first = workspace.take_panel_a([32, 12]);
+        let first_pointer = first
+            .data()
+            .expect("an owned panel has contiguous storage")
+            .as_ptr();
+        workspace.recycle_panel_a(first);
+
+        // A smaller subsequent panel fits in the existing allocation. RLST's
+        // resize-in-place delegates to Vec::resize, which retains capacity.
+        let second = workspace.take_panel_a([16, 8]);
+        let second_pointer = second
+            .data()
+            .expect("an owned panel has contiguous storage")
+            .as_ptr();
+        assert_eq!(first_pointer, second_pointer);
+        workspace.recycle_panel_a(second);
+
+        // The two checkout slots are independent because extraction needs A
+        // and B to coexist during a least-squares solve.
+        let a = workspace.take_panel_a([8, 4]);
+        let b = workspace.take_panel_b([8, 3]);
+        assert_ne!(
+            a.data().expect("panel A is contiguous").as_ptr(),
+            b.data().expect("panel B is contiguous").as_ptr()
+        );
     }
 }

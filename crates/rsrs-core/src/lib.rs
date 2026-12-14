@@ -10,6 +10,7 @@ pub mod factorized_operator;
 pub mod interpolative_decomposition;
 pub mod regularized_least_squares;
 pub mod reporting;
+pub mod sample_workspace;
 pub mod sampled_cycle;
 pub mod sampled_id;
 pub mod sampled_multilevel;

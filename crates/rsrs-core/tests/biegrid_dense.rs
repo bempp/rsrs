@@ -164,7 +164,9 @@ where
 
 fn run<Item>(matrix: &DynArray<Item, 2>, points: &[[f64; 3]], label: &str)
 where
-    Item: rlst::dense::linalg::lapack::interpolative_decomposition::MatrixId + rlst::Lapack,
+    Item: rlst::dense::linalg::lapack::interpolative_decomposition::MatrixId
+        + rlst::Lapack
+        + rlst::Gemm,
     Item::Real: Into<f64>,
 {
     let schedule = plans(points, 4, 16);

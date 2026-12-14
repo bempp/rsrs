@@ -11,12 +11,20 @@ use std::collections::BTreeMap;
 
 #[cfg(feature = "hdf5-store")]
 pub mod hdf5_store;
+#[cfg(feature = "hdf5-store")]
+pub mod hdf5_working_cache;
+pub mod working_cache;
 
 /// Current on-disk sample schema.
 pub const FORMAT_VERSION: u32 = 2;
 pub const LEGACY_FORMAT_VERSION: u32 = 1;
 /// Current deterministic generator algorithm.
-pub const GENERATOR_VERSION: u32 = 1;
+/// Current generator version. Version 2 changes sparse-JL occupancy from
+/// independent Bernoulli entries to one deterministically selected entry per
+/// column in every complete `sparse_inverse_density`-row window. Version 1 is
+/// retained so existing caches remain exactly reproducible.
+pub const GENERATOR_VERSION: u32 = 2;
+pub const LEGACY_GENERATOR_VERSION: u32 = 1;
 
 /// Identifies the statistically independent RSRS test family.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -117,15 +125,22 @@ impl SampleCacheMetadata {
         if self.format_version == LEGACY_FORMAT_VERSION && self.z_test.is_none() {
             return Err(MetadataError::LegacyFormatRequiresZ);
         }
-        let expected_distribution = match self.scalar_kind {
-            ScalarKind::Real64 => TestDistribution::RealStandardNormal,
-            ScalarKind::Complex64 => TestDistribution::CircularComplexStandardNormal,
+        let compatible = |generator: &GeneratorSpec| match self.scalar_kind {
+            ScalarKind::Real64 => matches!(
+                generator.distribution,
+                TestDistribution::Gaussian | TestDistribution::SparseJl | TestDistribution::Srht
+            ),
+            ScalarKind::Complex64 if generator.version == LEGACY_GENERATOR_VERSION => true,
+            ScalarKind::Complex64 => matches!(
+                generator.distribution,
+                TestDistribution::CircularComplexGaussian | TestDistribution::ComplexSparseJl
+            ),
         };
-        if self.y_test.generator.distribution != expected_distribution
+        if !compatible(&self.y_test.generator)
             || self
                 .z_test
                 .as_ref()
-                .is_some_and(|recipe| recipe.generator.distribution != expected_distribution)
+                .is_some_and(|recipe| !compatible(&recipe.generator))
         {
             return Err(MetadataError::DistributionMismatch);
         }
@@ -196,10 +211,23 @@ pub struct BatchManifest {
 #[serde(rename_all = "snake_case")]
 pub enum TestDistribution {
     /// Independent real `N(0, 1)` entries.
-    RealStandardNormal,
+    #[serde(alias = "real_standard_normal")]
+    Gaussian,
     /// Circular complex entries `(x + i y) / sqrt(2)`, with independent
     /// `x, y ~ N(0, 1)`, hence `E[|z|^2] = 1` and `E[z^2] = 0`.
-    CircularComplexStandardNormal,
+    #[serde(alias = "circular_complex_standard_normal")]
+    CircularComplexGaussian,
+    /// Sparse Rademacher JL entries. Generator version 1 uses independent
+    /// Bernoulli occupancy. Version 2 selects exactly one nonzero per column
+    /// in each complete `sparse_inverse_density`-row window, retaining unit
+    /// second moment while remaining append- and chunk-invariant.
+    SparseJl,
+    /// Circular complex sparse JL entries with phases in `{1, i, -1, -i}`.
+    ComplexSparseJl,
+    /// Rows of a randomly signed, deterministically subsampled Hadamard
+    /// transform. Non-power-of-two dimensions use a padded transform and
+    /// retain the requested leading columns.
+    Srht,
 }
 
 /// Complete recipe required to regenerate a test matrix.
@@ -213,6 +241,15 @@ pub struct GeneratorSpec {
     pub family: TestFamily,
     /// Entry distribution and normalization.
     pub distribution: TestDistribution,
+    /// Reciprocal sparse density. Version 1 interprets eight as independent
+    /// nonzero probability `1/8`; version 2 places one nonzero in each
+    /// complete eight-row window for every coordinate.
+    #[serde(default = "default_sparse_inverse_density")]
+    pub sparse_inverse_density: u32,
+}
+
+const fn default_sparse_inverse_density() -> u32 {
+    8
 }
 
 impl GeneratorSpec {
@@ -223,12 +260,26 @@ impl GeneratorSpec {
             seed,
             family,
             distribution,
+            sparse_inverse_density: default_sparse_inverse_density(),
         }
     }
 
+    /// Set the reciprocal sparse-JL density.
+    pub fn with_sparse_inverse_density(mut self, inverse_density: u32) -> Self {
+        self.sparse_inverse_density = inverse_density;
+        self
+    }
+
     fn validate(&self) -> Result<(), GeneratorError> {
-        if self.version != GENERATOR_VERSION {
+        if self.version != LEGACY_GENERATOR_VERSION && self.version != GENERATOR_VERSION {
             return Err(GeneratorError::UnsupportedVersion(self.version));
+        }
+        if matches!(
+            self.distribution,
+            TestDistribution::SparseJl | TestDistribution::ComplexSparseJl
+        ) && self.sparse_inverse_density == 0
+        {
+            return Err(GeneratorError::InvalidSparseInverseDensity);
         }
         Ok(())
     }
@@ -246,6 +297,10 @@ pub enum GeneratorError {
         expected: TestDistribution,
         actual: TestDistribution,
     },
+    /// A sparse distribution requested a zero reciprocal density.
+    InvalidSparseInverseDensity,
+    /// SRHT cannot supply more unique transform rows than its padded order.
+    SrhtRowRangeExceedsTransform { requested: usize, available: usize },
 }
 
 impl std::fmt::Display for GeneratorError {
@@ -258,6 +313,16 @@ impl std::fmt::Display for GeneratorError {
             Self::DistributionMismatch { expected, actual } => write!(
                 f,
                 "RSRS test distribution mismatch: expected {expected:?}, got {actual:?}"
+            ),
+            Self::InvalidSparseInverseDensity => {
+                write!(f, "sparse inverse density must be positive")
+            }
+            Self::SrhtRowRangeExceedsTransform {
+                requested,
+                available,
+            } => write!(
+                f,
+                "SRHT requested {requested} rows but its padded transform has only {available}"
             ),
         }
     }
@@ -305,18 +370,144 @@ fn normal_at(spec: &GeneratorSpec, scalar_index: u64) -> f64 {
     }
 }
 
-fn element_offset(row_offset: usize, rows: usize, dimension: usize) -> Result<u64, GeneratorError> {
-    let end_row = row_offset
-        .checked_add(rows)
+#[inline]
+fn sparse_real_at(spec: &GeneratorSpec, scalar_index: u64) -> f64 {
+    let occupancy = word(spec, scalar_index.wrapping_mul(2));
+    if occupancy % u64::from(spec.sparse_inverse_density) != 0 {
+        return 0.0;
+    }
+    let sign = word(spec, scalar_index.wrapping_mul(2).wrapping_add(1));
+    let scale = f64::from(spec.sparse_inverse_density).sqrt();
+    if sign & 1 == 0 {
+        scale
+    } else {
+        -scale
+    }
+}
+
+#[inline]
+fn sparse_counter(row_block: u64, column: u64, domain: u64) -> u64 {
+    domain
+        ^ row_block.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ column.wrapping_mul(0xBF58_476D_1CE4_E5B9)
+}
+
+#[inline]
+fn sparse_real_entry(
+    spec: &GeneratorSpec,
+    row: usize,
+    column: usize,
+    matrix_columns: usize,
+) -> Result<f64, GeneratorError> {
+    if spec.version == LEGACY_GENERATOR_VERSION {
+        let index = row
+            .checked_mul(matrix_columns)
+            .and_then(|value| value.checked_add(column))
+            .ok_or(GeneratorError::IndexOverflow)?;
+        return Ok(sparse_real_at(spec, index as u64));
+    }
+    let inverse_density = u64::from(spec.sparse_inverse_density);
+    let row = u64::try_from(row).map_err(|_| GeneratorError::IndexOverflow)?;
+    let column = u64::try_from(column).map_err(|_| GeneratorError::IndexOverflow)?;
+    let block = row / inverse_density;
+    let counter = sparse_counter(block, column, 0x534a_4c54_5f4f_4343);
+    if row % inverse_density != word(spec, counter) % inverse_density {
+        return Ok(0.0);
+    }
+    let scale = f64::from(spec.sparse_inverse_density).sqrt();
+    Ok(
+        if word(spec, sparse_counter(block, column, 0x534a_4c54_5f53_4947)) & 1 == 0 {
+            scale
+        } else {
+            -scale
+        },
+    )
+}
+
+#[inline]
+fn sparse_complex_at(spec: &GeneratorSpec, scalar_index: u64) -> Complex<f64> {
+    let occupancy = word(spec, scalar_index.wrapping_mul(2));
+    if occupancy % u64::from(spec.sparse_inverse_density) != 0 {
+        return Complex::new(0.0, 0.0);
+    }
+    let phase = word(spec, scalar_index.wrapping_mul(2).wrapping_add(1)) & 3;
+    let scale = f64::from(spec.sparse_inverse_density).sqrt();
+    match phase {
+        0 => Complex::new(scale, 0.0),
+        1 => Complex::new(0.0, scale),
+        2 => Complex::new(-scale, 0.0),
+        _ => Complex::new(0.0, -scale),
+    }
+}
+
+#[inline]
+fn sparse_complex_entry(
+    spec: &GeneratorSpec,
+    row: usize,
+    column: usize,
+    matrix_columns: usize,
+) -> Result<Complex<f64>, GeneratorError> {
+    if spec.version == LEGACY_GENERATOR_VERSION {
+        let index = row
+            .checked_mul(matrix_columns)
+            .and_then(|value| value.checked_add(column))
+            .ok_or(GeneratorError::IndexOverflow)?;
+        return Ok(sparse_complex_at(spec, index as u64));
+    }
+    let inverse_density = u64::from(spec.sparse_inverse_density);
+    let row = u64::try_from(row).map_err(|_| GeneratorError::IndexOverflow)?;
+    let column = u64::try_from(column).map_err(|_| GeneratorError::IndexOverflow)?;
+    let block = row / inverse_density;
+    let counter = sparse_counter(block, column, 0x4353_4a4c_5f4f_4343);
+    if row % inverse_density != word(spec, counter) % inverse_density {
+        return Ok(Complex::new(0.0, 0.0));
+    }
+    let scale = f64::from(spec.sparse_inverse_density).sqrt();
+    let phase = word(spec, sparse_counter(block, column, 0x4353_4a4c_5f50_4841)) & 3;
+    Ok(match phase {
+        0 => Complex::new(scale, 0.0),
+        1 => Complex::new(0.0, scale),
+        2 => Complex::new(-scale, 0.0),
+        _ => Complex::new(0.0, -scale),
+    })
+}
+
+fn srht_value(
+    spec: &GeneratorSpec,
+    global_row: usize,
+    column: usize,
+    dimension: usize,
+) -> Result<f64, GeneratorError> {
+    let order = dimension
+        .checked_next_power_of_two()
         .ok_or(GeneratorError::IndexOverflow)?;
-    let end = end_row
-        .checked_mul(dimension)
-        .ok_or(GeneratorError::IndexOverflow)?;
-    u64::try_from(end).map_err(|_| GeneratorError::IndexOverflow)?;
-    let start = row_offset
-        .checked_mul(dimension)
-        .ok_or(GeneratorError::IndexOverflow)?;
-    u64::try_from(start).map_err(|_| GeneratorError::IndexOverflow)
+    if global_row >= order {
+        return Err(GeneratorError::SrhtRowRangeExceedsTransform {
+            requested: global_row + 1,
+            available: order,
+        });
+    }
+    let mask = (order as u64) - 1;
+    // Odd multiplication plus an offset is a permutation modulo a power of
+    // two, so appended rows never repeat an earlier transform row.
+    let multiplier = word(spec, 0x5352_4854_5f52_4f57) | 1;
+    let offset = word(spec, 0x5352_4854_5f4f_4646);
+    let hadamard_row = multiplier
+        .wrapping_mul(global_row as u64)
+        .wrapping_add(offset)
+        & mask;
+    let hadamard_sign = if (hadamard_row & column as u64).count_ones() & 1 == 0 {
+        1.0
+    } else {
+        -1.0
+    };
+    let diagonal_sign = if word(spec, 0x5352_4854_5f44_0000u64.wrapping_add(column as u64)) & 1 == 0
+    {
+        1.0
+    } else {
+        -1.0
+    };
+    Ok(hadamard_sign * diagonal_sign)
 }
 
 /// Generate a row-major block of real Gaussian test rows.
@@ -326,20 +517,50 @@ pub fn generate_real(
     rows: usize,
     dimension: usize,
 ) -> Result<Vec<f64>, GeneratorError> {
+    let last = row_offset
+        .checked_add(rows)
+        .ok_or(GeneratorError::IndexOverflow)?;
+    generate_real_indexed(spec, row_offset..last, 0..dimension, dimension)
+}
+
+/// Generate selected rows and global columns without materializing the
+/// intervening entries. Values are returned row-major in the iteration order
+/// supplied by `rows` and `columns`.
+pub fn generate_real_indexed(
+    spec: &GeneratorSpec,
+    rows: impl IntoIterator<Item = usize>,
+    columns: impl IntoIterator<Item = usize> + Clone,
+    matrix_columns: usize,
+) -> Result<Vec<f64>, GeneratorError> {
     spec.validate()?;
-    if spec.distribution != TestDistribution::RealStandardNormal {
+    if !matches!(
+        spec.distribution,
+        TestDistribution::Gaussian | TestDistribution::SparseJl | TestDistribution::Srht
+    ) {
         return Err(GeneratorError::DistributionMismatch {
-            expected: TestDistribution::RealStandardNormal,
+            expected: TestDistribution::Gaussian,
             actual: spec.distribution,
         });
     }
-    let start = element_offset(row_offset, rows, dimension)?;
-    let count = rows
-        .checked_mul(dimension)
-        .ok_or(GeneratorError::IndexOverflow)?;
-    Ok((0..count)
-        .map(|index| normal_at(spec, start + index as u64))
-        .collect())
+    let mut values = Vec::new();
+    for row in rows {
+        for column in columns.clone() {
+            if column >= matrix_columns {
+                return Err(GeneratorError::IndexOverflow);
+            }
+            let scalar_index = row
+                .checked_mul(matrix_columns)
+                .and_then(|value| value.checked_add(column))
+                .ok_or(GeneratorError::IndexOverflow)? as u64;
+            values.push(match spec.distribution {
+                TestDistribution::Gaussian => normal_at(spec, scalar_index),
+                TestDistribution::SparseJl => sparse_real_entry(spec, row, column, matrix_columns)?,
+                TestDistribution::Srht => srht_value(spec, row, column, matrix_columns)?,
+                _ => unreachable!(),
+            });
+        }
+    }
+    Ok(values)
 }
 
 /// Generate a row-major block of circular complex Gaussian test rows.
@@ -349,41 +570,58 @@ pub fn generate_complex(
     rows: usize,
     dimension: usize,
 ) -> Result<Vec<Complex<f64>>, GeneratorError> {
-    spec.validate()?;
-    if spec.distribution != TestDistribution::CircularComplexStandardNormal {
-        return Err(GeneratorError::DistributionMismatch {
-            expected: TestDistribution::CircularComplexStandardNormal,
-            actual: spec.distribution,
-        });
-    }
-    let element_start = element_offset(row_offset, rows, dimension)?;
-    let count = rows
-        .checked_mul(dimension)
+    let last = row_offset
+        .checked_add(rows)
         .ok_or(GeneratorError::IndexOverflow)?;
-    if count != 0 {
-        let final_element = element_start
-            .checked_add((count - 1) as u64)
-            .ok_or(GeneratorError::IndexOverflow)?;
-        final_element
-            .checked_mul(2)
-            .and_then(|index| index.checked_add(1))
-            .ok_or(GeneratorError::IndexOverflow)?;
+    generate_complex_indexed(spec, row_offset..last, 0..dimension, dimension)
+}
+
+/// Complex counterpart of [`generate_real_indexed`].
+pub fn generate_complex_indexed(
+    spec: &GeneratorSpec,
+    rows: impl IntoIterator<Item = usize>,
+    columns: impl IntoIterator<Item = usize> + Clone,
+    matrix_columns: usize,
+) -> Result<Vec<Complex<f64>>, GeneratorError> {
+    spec.validate()?;
+    let mut values = Vec::new();
+    for row in rows {
+        for column in columns.clone() {
+            if column >= matrix_columns {
+                return Err(GeneratorError::IndexOverflow);
+            }
+            let element = row
+                .checked_mul(matrix_columns)
+                .and_then(|value| value.checked_add(column))
+                .ok_or(GeneratorError::IndexOverflow)? as u64;
+            values.push(match spec.distribution {
+                TestDistribution::CircularComplexGaussian => {
+                    let real_index = element
+                        .checked_mul(2)
+                        .ok_or(GeneratorError::IndexOverflow)?;
+                    let scale = std::f64::consts::FRAC_1_SQRT_2;
+                    Complex::new(
+                        normal_at(spec, real_index) * scale,
+                        normal_at(spec, real_index + 1) * scale,
+                    )
+                }
+                // Retained for explicitly requested legacy compatibility. New
+                // complex cache metadata should select one of the proper
+                // complex distributions instead.
+                TestDistribution::Gaussian => Complex::new(normal_at(spec, element), 0.0),
+                TestDistribution::SparseJl => {
+                    Complex::new(sparse_real_entry(spec, row, column, matrix_columns)?, 0.0)
+                }
+                TestDistribution::ComplexSparseJl => {
+                    sparse_complex_entry(spec, row, column, matrix_columns)?
+                }
+                TestDistribution::Srht => {
+                    Complex::new(srht_value(spec, row, column, matrix_columns)?, 0.0)
+                }
+            });
+        }
     }
-    let scale = std::f64::consts::FRAC_1_SQRT_2;
-    Ok((0..count)
-        .map(|index| {
-            let element = element_start
-                .checked_add(index as u64)
-                .expect("element range was checked before generation");
-            let real_index = element
-                .checked_mul(2)
-                .expect("complex scalar range was checked before generation");
-            Complex::new(
-                normal_at(spec, real_index) * scale,
-                normal_at(spec, real_index + 1) * scale,
-            )
-        })
-        .collect())
+    Ok(values)
 }
 
 /// Stable digest of a real test block, including its shape and row offset.
@@ -430,9 +668,18 @@ pub fn digest_recipe(recipe: &TestMatrixRecipe, row_offset: usize, rows: usize) 
         TestFamily::Z => 1,
     }]);
     digest.update([match recipe.generator.distribution {
-        TestDistribution::RealStandardNormal => 0,
-        TestDistribution::CircularComplexStandardNormal => 1,
+        TestDistribution::Gaussian => 0,
+        TestDistribution::CircularComplexGaussian => 1,
+        TestDistribution::SparseJl => 2,
+        TestDistribution::ComplexSparseJl => 3,
+        TestDistribution::Srht => 4,
     }]);
+    if matches!(
+        recipe.generator.distribution,
+        TestDistribution::SparseJl | TestDistribution::ComplexSparseJl
+    ) {
+        digest.update(recipe.generator.sparse_inverse_density.to_le_bytes());
+    }
     digest.update((row_offset as u64).to_le_bytes());
     digest.update((rows as u64).to_le_bytes());
     digest.update((recipe.columns as u64).to_le_bytes());
@@ -445,7 +692,7 @@ mod tests {
 
     #[test]
     fn real_generation_is_chunk_invariant() {
-        let spec = GeneratorSpec::new(12345, TestFamily::Y, TestDistribution::RealStandardNormal);
+        let spec = GeneratorSpec::new(12345, TestFamily::Y, TestDistribution::Gaussian);
         let all = generate_real(&spec, 0, 13, 17).unwrap();
         let mut chunked = generate_real(&spec, 0, 5, 17).unwrap();
         chunked.extend(generate_real(&spec, 5, 8, 17).unwrap());
@@ -454,16 +701,8 @@ mod tests {
 
     #[test]
     fn complex_generation_is_chunk_invariant_and_streams_are_distinct() {
-        let y = GeneratorSpec::new(
-            9,
-            TestFamily::Y,
-            TestDistribution::CircularComplexStandardNormal,
-        );
-        let z = GeneratorSpec::new(
-            9,
-            TestFamily::Z,
-            TestDistribution::CircularComplexStandardNormal,
-        );
+        let y = GeneratorSpec::new(9, TestFamily::Y, TestDistribution::CircularComplexGaussian);
+        let z = GeneratorSpec::new(9, TestFamily::Z, TestDistribution::CircularComplexGaussian);
         let all = generate_complex(&y, 0, 11, 19).unwrap();
         let mut chunked = generate_complex(&y, 0, 7, 19).unwrap();
         chunked.extend(generate_complex(&y, 7, 4, 19).unwrap());
@@ -476,7 +715,7 @@ mod tests {
         let spec = GeneratorSpec::new(
             20261123,
             TestFamily::Y,
-            TestDistribution::CircularComplexStandardNormal,
+            TestDistribution::CircularComplexGaussian,
         );
         let values = generate_complex(&spec, 0, 1000, 100).unwrap();
         let count = values.len() as f64;
@@ -496,8 +735,103 @@ mod tests {
     }
 
     #[test]
+    fn sparse_jl_is_chunk_invariant_and_unit_variance() {
+        let spec = GeneratorSpec::new(73, TestFamily::Y, TestDistribution::SparseJl)
+            .with_sparse_inverse_density(8);
+        let all = generate_real(&spec, 0, 1000, 128).unwrap();
+        let mut chunked = generate_real(&spec, 0, 317, 128).unwrap();
+        chunked.extend(generate_real(&spec, 317, 683, 128).unwrap());
+        assert_eq!(all, chunked);
+        let nonzero_fraction =
+            all.iter().filter(|value| **value != 0.0).count() as f64 / all.len() as f64;
+        let second_moment = all.iter().map(|value| value * value).sum::<f64>() / all.len() as f64;
+        assert!((nonzero_fraction - 0.125).abs() < 0.005);
+        assert!((second_moment - 1.0).abs() < 0.04);
+        for column in 0..128 {
+            for block in 0..(1000 / 8) {
+                let nonzeros = (0..8)
+                    .filter(|offset| all[(block * 8 + offset) * 128 + column] != 0.0)
+                    .count();
+                assert_eq!(nonzeros, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn complex_sparse_jl_is_circular_and_chunk_invariant() {
+        let spec = GeneratorSpec::new(74, TestFamily::Z, TestDistribution::ComplexSparseJl)
+            .with_sparse_inverse_density(4);
+        let all = generate_complex(&spec, 0, 700, 64).unwrap();
+        let mut chunked = generate_complex(&spec, 0, 211, 64).unwrap();
+        chunked.extend(generate_complex(&spec, 211, 489, 64).unwrap());
+        assert_eq!(all, chunked);
+        let pseudo_variance =
+            all.iter().map(|value| value * value).sum::<Complex<f64>>() / all.len() as f64;
+        assert!(pseudo_variance.norm() < 0.04);
+    }
+
+    #[test]
+    fn indexed_generation_matches_selection_from_complete_rows() {
+        let rows = [2, 7, 11];
+        let columns = [1, 5, 13, 20];
+        for distribution in [TestDistribution::Gaussian, TestDistribution::SparseJl] {
+            let spec =
+                GeneratorSpec::new(89, TestFamily::Y, distribution).with_sparse_inverse_density(4);
+            let complete = generate_real(&spec, 0, 12, 23).unwrap();
+            let indexed = generate_real_indexed(&spec, rows, columns, 23).unwrap();
+            let mut expected = Vec::new();
+            for row in rows {
+                for column in columns {
+                    expected.push(complete[row * 23 + column]);
+                }
+            }
+            assert_eq!(indexed, expected);
+        }
+
+        let spec = GeneratorSpec::new(90, TestFamily::Z, TestDistribution::ComplexSparseJl)
+            .with_sparse_inverse_density(4);
+        let complete = generate_complex(&spec, 0, 12, 23).unwrap();
+        let indexed = generate_complex_indexed(&spec, rows, columns, 23).unwrap();
+        let mut expected = Vec::new();
+        for row in rows {
+            for column in columns {
+                expected.push(complete[row * 23 + column]);
+            }
+        }
+        assert_eq!(indexed, expected);
+    }
+
+    #[test]
+    fn legacy_sparse_generator_remains_reproducible() {
+        let mut legacy = GeneratorSpec::new(73, TestFamily::Y, TestDistribution::SparseJl)
+            .with_sparse_inverse_density(8);
+        legacy.version = LEGACY_GENERATOR_VERSION;
+        let values = generate_real(&legacy, 0, 9, 17).unwrap();
+        for (index, value) in values.iter().enumerate() {
+            assert_eq!(*value, sparse_real_at(&legacy, index as u64));
+        }
+    }
+
+    #[test]
+    fn srht_rows_are_chunk_invariant_and_orthogonal_at_power_of_two_dimension() {
+        let spec = GeneratorSpec::new(75, TestFamily::Y, TestDistribution::Srht);
+        let all = generate_real(&spec, 0, 16, 32).unwrap();
+        let mut chunked = generate_real(&spec, 0, 6, 32).unwrap();
+        chunked.extend(generate_real(&spec, 6, 10, 32).unwrap());
+        assert_eq!(all, chunked);
+        for first in 0..16 {
+            for second in 0..16 {
+                let inner = (0..32)
+                    .map(|column| all[first * 32 + column] * all[second * 32 + column])
+                    .sum::<f64>();
+                assert_eq!(inner, if first == second { 32.0 } else { 0.0 });
+            }
+        }
+    }
+
+    #[test]
     fn unsupported_version_is_rejected() {
-        let mut spec = GeneratorSpec::new(0, TestFamily::Y, TestDistribution::RealStandardNormal);
+        let mut spec = GeneratorSpec::new(0, TestFamily::Y, TestDistribution::Gaussian);
         spec.version += 1;
         assert_eq!(
             generate_real(&spec, 0, 1, 1),
@@ -506,7 +840,7 @@ mod tests {
     }
 
     fn example_metadata() -> SampleCacheMetadata {
-        let distribution = TestDistribution::CircularComplexStandardNormal;
+        let distribution = TestDistribution::CircularComplexGaussian;
         SampleCacheMetadata {
             format_version: FORMAT_VERSION,
             scalar_kind: ScalarKind::Complex64,
@@ -534,6 +868,19 @@ mod tests {
         let encoded = serde_json::to_vec(&metadata).unwrap();
         let decoded: SampleCacheMetadata = serde_json::from_slice(&encoded).unwrap();
         assert_eq!(metadata, decoded);
+    }
+
+    #[test]
+    fn legacy_distribution_names_remain_deserializable() {
+        assert_eq!(
+            serde_json::from_str::<TestDistribution>("\"real_standard_normal\"").unwrap(),
+            TestDistribution::Gaussian
+        );
+        assert_eq!(
+            serde_json::from_str::<TestDistribution>("\"circular_complex_standard_normal\"")
+                .unwrap(),
+            TestDistribution::CircularComplexGaussian
+        );
     }
 
     #[test]
@@ -604,11 +951,17 @@ mod tests {
             generator: GeneratorSpec::new(
                 19,
                 TestFamily::Y,
-                TestDistribution::CircularComplexStandardNormal,
+                TestDistribution::CircularComplexGaussian,
             ),
         };
         assert_eq!(
             hex(digest_recipe(&recipe, 7, 2)),
+            "a3ac2582f62c9c84fbd6f424696984bb8c089ebff4ec4e82f574bbe9901bae34"
+        );
+        let mut legacy = recipe.clone();
+        legacy.generator.version = LEGACY_GENERATOR_VERSION;
+        assert_eq!(
+            hex(digest_recipe(&legacy, 7, 2)),
             "3dd7704f1faff3070705689a302b611c716349ebbbbc788edd3fe6a51be61bf3"
         );
     }

@@ -10,6 +10,9 @@ use rsrs_core::scheduling::{
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+#[cfg(feature = "tetraleaf")]
+pub mod tetraleaf;
+
 /// Build the exact geometry hierarchy used by bempp-octree, while keeping the
 /// numerical core independent from MPI and the octree implementation.
 pub fn fixed_rank_plan_from_octree<C: CommunicatorCollectives>(
@@ -24,7 +27,7 @@ pub fn fixed_rank_plan_from_octree<C: CommunicatorCollectives>(
         rank,
         oversampling,
         FixedRankSamplingMode::PerLevel,
-        BatchingStrategy::HistoricalActiveNearFields,
+        BatchingStrategy::ConservativeDisjointNearFields,
     )
 }
 
@@ -289,6 +292,47 @@ mod tests {
             .filter(|(key, indices)| key.level() == maximum_level && indices.len() > 2)
             .count();
         assert_eq!(deepest_cycles, deep_occupied_leaves);
+
+        #[cfg(feature = "tetraleaf")]
+        {
+            use crate::tetraleaf::hierarchy_from_tetraleaf;
+            use tetraleaf_octree::{morton, octree::OctreeOptions, PhysicalBox};
+
+            let domain = PhysicalBox::new(tree.bounding_box().coordinates());
+            let fine_keys = points
+                .iter()
+                .map(|point| morton::from_physical_point(point.coords(), &domain, 16))
+                .collect::<Vec<_>>();
+            let options = OctreeOptions::new().with_max_level(5).with_max_fine_keys(8);
+            let tetraleaf_tree = tetraleaf_octree::Octree::new(&fine_keys, options, &communicator);
+            let hierarchy = hierarchy_from_tetraleaf(&tetraleaf_tree, &fine_keys, 1).unwrap();
+            assert_eq!(hierarchy[0].level, tetraleaf_tree.global_max_level());
+            assert!(hierarchy
+                .iter()
+                .flat_map(|level| &level.boxes)
+                .all(|box_| box_.indices.windows(2).all(|pair| pair[0] < pair[1])));
+
+            // Repeated coordinates still correspond to distinct matrix rows.
+            let mut fine_keys = fine_keys;
+            fine_keys.push(fine_keys[0]);
+            let tetraleaf_tree = tetraleaf_octree::Octree::new(&fine_keys, options, &communicator);
+            let hierarchy = hierarchy_from_tetraleaf(&tetraleaf_tree, &fine_keys, 1).unwrap();
+            assert!(hierarchy
+                .windows(2)
+                .all(|pair| pair[0].level > pair[1].level));
+            let mut covered = hierarchy[0]
+                .boxes
+                .iter()
+                .flat_map(|box_| box_.indices.iter().copied())
+                .collect::<Vec<_>>();
+            covered.sort_unstable();
+            assert_eq!(covered, (0..fine_keys.len()).collect::<Vec<_>>());
+            assert!(hierarchy.iter().all(|level| level.boxes.iter().all(|box_| {
+                box_.near_box_ids
+                    .iter()
+                    .all(|&near| near < level.boxes.len())
+            })));
+        }
         drop(universe);
     }
 }

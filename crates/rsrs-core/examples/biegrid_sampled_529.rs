@@ -9,14 +9,19 @@ use rand_distr::StandardNormal;
 use rlst::{
     base_types::c64,
     dense::{array::DynArray, linalg::lapack::interpolative_decomposition::MatrixId},
-    dot_blas, EvaluateArray, Gemm, Lapack, RlstScalar,
+    dot_blas, EvaluateArray, Gemm, HermitianRankK, Lapack, RlstScalar,
 };
 use rsrs_core::{
+    configuration::{MatrixSymmetry, PivotMethod},
     elementary_factor::FactorMode,
     interpolative_decomposition::IdMethod,
     regularized_least_squares::{Regularization, RegularizedLeastSquaresMethod},
     sampled_id::{InMemorySampleProvider, SampleBlock, ZMode},
     sampled_multilevel::{SampledCyclePlan, SampledMultilevelFactorization},
+    sampled_options::{
+        ExtractionOptions, NullificationMethod, PivotOptions, SampledFactorizationOptions,
+    },
+    scheduling::FactorizationPlan,
 };
 use std::{fs, path::PathBuf, time::Instant};
 
@@ -54,7 +59,7 @@ struct Fixture {
 
 fn fixture() -> Fixture {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../tests/fixtures/biegrid_perturbed/cells22_scale1e-2_seed12345.bin");
+        .join("tests/fixtures/biegrid_perturbed/cells22_scale1e-2_seed12345.bin");
     let mut reader = Reader::new(fs::read(path).unwrap());
     assert_eq!(reader.take(MAGIC.len()), MAGIC);
     let n = reader.u64() as usize;
@@ -142,8 +147,122 @@ fn plans(points: &[[f64; 3]], boxes_per_axis: usize, rank: usize) -> Vec<Vec<Sam
     vec![level]
 }
 
-trait GaussianScalar: MatrixId + Lapack + Gemm {
+trait GaussianScalar: MatrixId + Lapack + Gemm + HermitianRankK {
     fn gaussian(rng: &mut ChaCha8Rng) -> Self;
+}
+
+fn benchmark_nullification(matrix: &DynArray<c64, 2>, points: &[[f64; 3]], seed: u64) {
+    let levels = plans(points, 4, 16);
+    let required = levels
+        .iter()
+        .flatten()
+        .map(|cycle| cycle.near_indices.len() + cycle.rank)
+        .max()
+        .unwrap_or(0);
+    let plan = FactorizationPlan::from_cycle_levels(matrix.shape()[0], levels, required);
+    let provider = samples(matrix, seed);
+    let regularization = Regularization {
+        mode: rsrs_core::regularized_least_squares::RegularizationMode::Scaled,
+        relative: 1.0e-14,
+        absolute_floor: 0.0,
+    };
+    let extraction = ExtractionOptions {
+        solver: RegularizedLeastSquaresMethod::Cholesky,
+        regularization,
+    };
+    let pivot = PivotOptions {
+        method: PivotMethod::Lu,
+        shift: 0.0,
+    };
+    let methods = [
+        (
+            "projection-lu",
+            NullificationMethod::Projection {
+                solver: RegularizedLeastSquaresMethod::Lu,
+                regularization,
+            },
+        ),
+        (
+            "projection-cholesky",
+            NullificationMethod::Projection {
+                solver: RegularizedLeastSquaresMethod::Cholesky,
+                regularization,
+            },
+        ),
+        (
+            "projection-svd",
+            NullificationMethod::Projection {
+                solver: RegularizedLeastSquaresMethod::Svd,
+                regularization,
+            },
+        ),
+        (
+            "qr-null-space",
+            NullificationMethod::Qr { tolerance: 1.0e-14 },
+        ),
+        (
+            "svd-null-space",
+            NullificationMethod::Svd { tolerance: 1.0e-14 },
+        ),
+    ];
+
+    println!(
+        "least_squares_benchmark n={} sample_rows={} seed={} methods={} extraction=cholesky",
+        matrix.shape()[0],
+        SAMPLE_ROWS,
+        seed,
+        methods.len()
+    );
+    for (label, nullification) in methods {
+        let started = Instant::now();
+        let (factors, report) =
+            SampledMultilevelFactorization::factorize_planned_with_report_and_options(
+                &provider,
+                SAMPLE_ROWS,
+                &plan,
+                IdMethod::Rrqr,
+                SampledFactorizationOptions {
+                    nullification,
+                    near_extraction: extraction,
+                    diagonal_extraction: extraction,
+                    near_pivot: pivot,
+                    diagonal_pivot: pivot,
+                    snapshot_tile_columns: None,
+                    maximum_batch_workspace_bytes: None,
+                    tile_scheduling_policy:
+                        rsrs_core::configuration::TileSchedulingPolicy::ParallelismFirst,
+                    reuse_worker_workspaces: true,
+                },
+                1,
+                MatrixSymmetry::General,
+            )
+            .unwrap();
+        let wall_seconds = started.elapsed().as_secs_f64();
+        let n = matrix.shape()[0];
+        let mut identity = DynArray::<c64, 2>::from_shape([n, n]);
+        for index in 0..n {
+            identity[[index, index]] = c64::new(1.0, 0.0);
+        }
+        let approximation = factors
+            .apply(&identity, FactorMode::NoTrans, false)
+            .unwrap();
+        let approximation_error = relative_frobenius(&approximation, matrix);
+        let mut rhs = DynArray::<c64, 2>::from_shape([n, 1]);
+        for row in 0..n {
+            rhs[[row, 0]] = c64::new(
+                ((row + 1) as f64).sin() + 0.25 * ((row + 1) as f64).cos(),
+                0.0,
+            );
+        }
+        let solution = factors.apply(&rhs, FactorMode::NoTrans, true).unwrap();
+        let recovered = dense_apply(matrix, &solution);
+        let inverse_residual = relative_frobenius(&recovered, &rhs);
+        println!(
+            "least_squares_result method={label} factorization_seconds={:.6} wall_seconds={wall_seconds:.6} approximation_error={approximation_error:.12e} inverse_residual={inverse_residual:.12e} factor_bytes={}",
+            report.factorization_seconds,
+            report.factor_memory.total_bytes,
+        );
+    }
 }
 impl GaussianScalar for f64 {
     fn gaussian(rng: &mut ChaCha8Rng) -> Self {
@@ -287,6 +406,10 @@ where
 
 fn main() {
     let fixture = fixture();
+    if std::env::args().any(|argument| argument == "--least-squares-benchmark") {
+        benchmark_nullification(&fixture.complex_nonsymmetric, &fixture.points, 42345);
+        return;
+    }
     run(
         &fixture.real_symmetric,
         &fixture.points,

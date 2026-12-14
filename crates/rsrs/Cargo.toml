@@ -7,9 +7,32 @@ description = "Public Rust interface for dense SRS and sampled RSRS"
 
 [features]
 default = []
-hdf5-store = ["rsrs-samples/hdf5-store"]
+hdf5-store = [
+    "rsrs-samples/hdf5-store",
+    "dep:hdf5",
+    "dep:ndarray",
+    "dep:serde_json",
+    "dep:tempfile",
+]
+tetraleaf = ["rsrs-octree/tetraleaf"]
 
 [dependencies]
 rsrs-core = { path = "../rsrs-core" }
 rsrs-octree = { path = "../rsrs-octree" }
+rsrs-sampling = { path = "../rsrs-sampling" }
 rsrs-samples = { path = "../rsrs-samples" }
+rlst.workspace = true
+num-complex = "0.4"
+hdf5 = { git = "https://github.com/aldanor/hdf5-rust.git", branch = "master", optional = true }
+ndarray = { version = "0.15", optional = true }
+serde_json = { version = "1", optional = true }
+tempfile = { version = "3", optional = true }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+blas-src = { version = "0.14", features = ["accelerate"] }
+lapack-src = { version = "0.13", features = ["accelerate"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+blas-src = { version = "0.14", features = ["openblas"] }
+lapack-src = { version = "0.13", features = ["openblas"] }
+openblas-src = { version = "0.10", features = ["system"] }

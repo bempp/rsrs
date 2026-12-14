@@ -6,17 +6,17 @@ use crate::{
 use rlst::{
     base_types::RlstResult,
     dense::{array::DynArray, linalg::lapack::interpolative_decomposition::MatrixId},
-    Lapack,
+    Gemm, Lapack,
 };
 
 /// Apply and solve with a multilevel RSRS approximation without materializing
 /// either the approximation or its inverse.
-pub struct DenseFactorizedOperator<Item: MatrixId + Lapack> {
+pub struct DenseFactorizedOperator<Item: MatrixId + Lapack + Gemm> {
     factors: DenseMultilevelFactorization<Item>,
     diagonal: Vec<IndexedDiagonalBlock<Item>>,
 }
 
-impl<Item: MatrixId + Lapack> DenseFactorizedOperator<Item> {
+impl<Item: MatrixId + Lapack + Gemm> DenseFactorizedOperator<Item> {
     pub fn new(
         factors: DenseMultilevelFactorization<Item>,
         transformed: &DynArray<Item, 2>,
@@ -243,7 +243,7 @@ mod tests {
 
     fn check<Item, Make>(make: Make, tolerance: Item::Real)
     where
-        Item: MatrixId + Lapack,
+        Item: MatrixId + Lapack + Gemm,
         Make: Fn(f64, f64) -> Item,
     {
         let n = 9;

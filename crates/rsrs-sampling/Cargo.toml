@@ -1,0 +1,23 @@
+[package]
+name = "rsrs-sampling"
+version = "0.1.0"
+edition = "2021"
+license = "BSD-3-Clause"
+description = "Native Rust operator sampling for RSRS"
+
+[dependencies]
+rlst.workspace = true
+rsrs-core = { path = "../rsrs-core" }
+rsrs-samples = { path = "../rsrs-samples" }
+
+[dev-dependencies]
+approx = { version = "0.5", features = ["num-complex"] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+blas-src = { version = "0.14", features = ["accelerate"] }
+lapack-src = { version = "0.13", features = ["accelerate"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+blas-src = { version = "0.14", features = ["openblas"] }
+lapack-src = { version = "0.13", features = ["openblas"] }
+openblas-src = { version = "0.10", features = ["system"] }

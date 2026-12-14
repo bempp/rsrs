@@ -8,22 +8,27 @@ use crate::{
     configuration::MatrixSymmetry,
     interpolative_decomposition::{compute_candidate_id, IdMethod, IdRankSelection},
     regularized_least_squares::{
-        solve_regularized_least_squares, Regularization, RegularizedLeastSquaresMethod,
-        RegularizedLeastSquaresReport,
+        project_regularized_least_squares_row_block_with_workspace,
+        project_regularized_least_squares_with_workspace,
+        solve_regularized_least_squares_with_workspace, Regularization,
+        RegularizedLeastSquaresMethod, RegularizedLeastSquaresReport,
+        RegularizedLeastSquaresWorkspace,
     },
     sampled_options::NullificationMethod,
 };
+use num::Zero;
 use rlst::{
     dense::{
         array::DynArray,
         linalg::lapack::{
             interpolative_decomposition::{IdDecomposition, MatrixId},
-            null_space::NullSpaceMethod,
+            qr::{EnablePivoting, MqrSide, MqrTransMode},
         },
     },
-    dot_blas, EvaluateArray, Gemm, RlstScalar,
+    traits::linalg::decompositions::Qr,
+    Gemm, HermitianRankK, RlstScalar,
 };
-use std::{error::Error, fmt};
+use std::{error::Error, fmt, sync::Mutex};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ZMode {
@@ -95,6 +100,19 @@ pub trait SampleProvider<Item: RlstScalar> {
     fn z_mode(&self) -> ZMode;
     fn read_block(&self, first_row: usize, rows: usize) -> Result<SampleBlock<Item>, Self::Error>;
 
+    /// Read only selected global operator columns. Disk-backed providers
+    /// override this to avoid materializing the full sketch width. The
+    /// returned columns follow the requested order.
+    fn read_columns(
+        &self,
+        first_row: usize,
+        rows: usize,
+        global_columns: &[usize],
+    ) -> Result<SampleBlock<Item>, Self::Error> {
+        let block = self.read_block(first_row, rows)?;
+        Ok(copy_sample_columns(&block, global_columns))
+    }
+
     /// Borrow an already resident sample block when available. Algorithms use
     /// this only when its row count exactly matches the requested prefix. Cache
     /// providers may keep the default and continue to stream owned blocks.
@@ -110,10 +128,113 @@ pub struct InMemorySampleProvider<Item: RlstScalar> {
     z_mode: ZMode,
 }
 
+/// One-shot provider that transfers its complete resident block into the
+/// factorization instead of copying it. This is the preferred provider when
+/// the caller no longer needs the original arrays.
+pub struct OwnedSampleProvider<Item: RlstScalar> {
+    block: Mutex<Option<SampleBlock<Item>>>,
+    rows: usize,
+    dimension: usize,
+    z_mode: ZMode,
+}
+
+impl<Item: RlstScalar> OwnedSampleProvider<Item> {
+    pub fn new(block: SampleBlock<Item>, z_mode: ZMode) -> Result<Self, SampleError> {
+        block.validate()?;
+        Ok(Self {
+            rows: block.rows(),
+            dimension: block.dimension(),
+            block: Mutex::new(Some(block)),
+            z_mode,
+        })
+    }
+}
+
+fn copy_sample_rows<Item: RlstScalar>(
+    block: &SampleBlock<Item>,
+    first_row: usize,
+    rows: usize,
+) -> SampleBlock<Item> {
+    let columns = block.dimension();
+    let copy = |source: &DynArray<Item, 2>| {
+        let mut result = DynArray::<Item, 2>::from_shape([rows, columns]);
+        for column in 0..columns {
+            for row in 0..rows {
+                result[[row, column]] = source[[first_row + row, column]];
+            }
+        }
+        result
+    };
+    SampleBlock {
+        y_test: copy(&block.y_test),
+        y_sketch: copy(&block.y_sketch),
+        z_test: block.z_test.as_ref().map(copy),
+        z_sketch: block.z_sketch.as_ref().map(copy),
+    }
+}
+
+fn copy_sample_columns<Item: RlstScalar>(
+    block: &SampleBlock<Item>,
+    columns: &[usize],
+) -> SampleBlock<Item> {
+    let rows = block.rows();
+    let copy = |source: &DynArray<Item, 2>| {
+        let mut result = DynArray::<Item, 2>::from_shape([rows, columns.len()]);
+        for (local_column, &global_column) in columns.iter().enumerate() {
+            assert!(global_column < source.shape()[1]);
+            for row in 0..rows {
+                result[[row, local_column]] = source[[row, global_column]];
+            }
+        }
+        result
+    };
+    SampleBlock {
+        y_test: copy(&block.y_test),
+        y_sketch: copy(&block.y_sketch),
+        z_test: block.z_test.as_ref().map(copy),
+        z_sketch: block.z_sketch.as_ref().map(copy),
+    }
+}
+
+fn compact_column_indices(
+    target: &[usize],
+    near: &[usize],
+) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
+    let mut required = near.to_vec();
+    required.extend_from_slice(target);
+    required.sort_unstable();
+    required.dedup();
+    let positions = required
+        .iter()
+        .enumerate()
+        .map(|(local, &global)| (global, local))
+        .collect::<std::collections::HashMap<_, _>>();
+    let remap = |indices: &[usize]| {
+        indices
+            .iter()
+            .map(|index| positions[index])
+            .collect::<Vec<_>>()
+    };
+    let target_local = remap(target);
+    let near_local = remap(near);
+    (required, target_local, near_local)
+}
+
 impl<Item: RlstScalar> InMemorySampleProvider<Item> {
     pub fn new(block: SampleBlock<Item>, z_mode: ZMode) -> Result<Self, SampleError> {
         block.validate()?;
         Ok(Self { block, z_mode })
+    }
+
+    /// Convert a reusable provider into the one-shot ownership-transferring
+    /// provider used by memory-sensitive factorization entry points.
+    pub fn into_owned(self) -> OwnedSampleProvider<Item> {
+        OwnedSampleProvider {
+            rows: self.block.rows(),
+            dimension: self.block.dimension(),
+            block: Mutex::new(Some(self.block)),
+            z_mode: self.z_mode,
+        }
     }
 }
 
@@ -137,26 +258,47 @@ impl<Item: RlstScalar> SampleProvider<Item> for InMemorySampleProvider<Item> {
                 available: self.available_rows(),
             });
         }
-        let columns = self.dimension();
-        let copy = |source: &DynArray<Item, 2>| {
-            let mut result = DynArray::<Item, 2>::from_shape([rows, columns]);
-            for row in 0..rows {
-                for column in 0..columns {
-                    result[[row, column]] = source[[first_row + row, column]];
-                }
-            }
-            result
-        };
-        Ok(SampleBlock {
-            y_test: copy(&self.block.y_test),
-            y_sketch: copy(&self.block.y_sketch),
-            z_test: self.block.z_test.as_ref().map(copy),
-            z_sketch: self.block.z_sketch.as_ref().map(copy),
-        })
+        Ok(copy_sample_rows(&self.block, first_row, rows))
     }
 
     fn resident_block(&self) -> Option<&SampleBlock<Item>> {
         Some(&self.block)
+    }
+}
+
+impl<Item: RlstScalar> SampleProvider<Item> for OwnedSampleProvider<Item> {
+    type Error = SampleError;
+
+    fn available_rows(&self) -> usize {
+        self.rows
+    }
+
+    fn dimension(&self) -> usize {
+        self.dimension
+    }
+
+    fn z_mode(&self) -> ZMode {
+        self.z_mode
+    }
+
+    fn read_block(&self, first_row: usize, rows: usize) -> Result<SampleBlock<Item>, Self::Error> {
+        if first_row.saturating_add(rows) > self.rows {
+            return Err(SampleError::InsufficientRows {
+                requested: first_row.saturating_add(rows),
+                available: self.rows,
+            });
+        }
+        let mut block = self
+            .block
+            .lock()
+            .map_err(|_| SampleError::Provider("owned sample provider lock is poisoned".into()))?;
+        let resident = block.as_ref().ok_or_else(|| {
+            SampleError::Provider("owned sample block has already been transferred".into())
+        })?;
+        if first_row == 0 && rows == self.rows {
+            return Ok(block.take().expect("resident block was checked above"));
+        }
+        Ok(copy_sample_rows(resident, first_row, rows))
     }
 }
 
@@ -218,7 +360,7 @@ pub fn extract_sampled_near_blocks<Item, Provider>(
     least_squares: RegularizedLeastSquaresMethod,
 ) -> Result<SampledNearBlocks<Item>, SampleError>
 where
-    Item: MatrixId + Gemm,
+    Item: MatrixId + Gemm + HermitianRankK,
     Item::Real: Into<Item>,
     Provider: SampleProvider<Item>,
 {
@@ -244,7 +386,35 @@ pub fn extract_sampled_near_blocks_with_symmetry<Item, Provider>(
     symmetry: MatrixSymmetry,
 ) -> Result<SampledNearBlocks<Item>, SampleError>
 where
-    Item: MatrixId + Gemm,
+    Item: MatrixId + Gemm + HermitianRankK,
+    Item::Real: Into<Item>,
+    Provider: SampleProvider<Item>,
+{
+    extract_sampled_near_blocks_with_symmetry_and_workspace(
+        provider,
+        sample_rows,
+        target_indices,
+        near_indices,
+        regularization,
+        least_squares,
+        symmetry,
+        &mut RegularizedLeastSquaresWorkspace::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn extract_sampled_near_blocks_with_symmetry_and_workspace<Item, Provider>(
+    provider: &Provider,
+    sample_rows: usize,
+    target_indices: &[usize],
+    near_indices: &[usize],
+    regularization: Regularization<Item::Real>,
+    least_squares: RegularizedLeastSquaresMethod,
+    symmetry: MatrixSymmetry,
+    workspace: &mut RegularizedLeastSquaresWorkspace<Item>,
+) -> Result<SampledNearBlocks<Item>, SampleError>
+where
+    Item: MatrixId + Gemm + HermitianRankK,
     Item::Real: Into<Item>,
     Provider: SampleProvider<Item>,
 {
@@ -257,10 +427,12 @@ where
     let resident = provider
         .resident_block()
         .filter(|block| block.rows() == sample_rows);
+    let (required_columns, target_columns, near_columns) =
+        compact_column_indices(target_indices, near_indices);
     let owned = if resident.is_none() {
         Some(
             provider
-                .read_block(0, sample_rows)
+                .read_columns(0, sample_rows, &required_columns)
                 .map_err(|error| SampleError::Provider(error.to_string()))?,
         )
     } else {
@@ -268,15 +440,32 @@ where
     };
     let block = resident.unwrap_or_else(|| owned.as_ref().expect("owned sample block is present"));
     block.validate()?;
-    let y_test_near = select_columns(&block.y_test, near_indices, false);
-    let y_sketch_target = select_columns(&block.y_sketch, target_indices, false);
-    let (y_near_by_target, y_extraction) = solve_regularized_least_squares(
+    let target_columns = if resident.is_some() {
+        target_indices
+    } else {
+        &target_columns
+    };
+    let near_columns = if resident.is_some() {
+        near_indices
+    } else {
+        &near_columns
+    };
+    let mut y_test_near = workspace.take_panel_a([block.y_test.shape()[0], near_indices.len()]);
+    select_columns_into(&block.y_test, near_columns, false, &mut y_test_near);
+    let mut y_sketch_target =
+        workspace.take_panel_b([block.y_sketch.shape()[0], target_indices.len()]);
+    select_columns_into(&block.y_sketch, target_columns, false, &mut y_sketch_target);
+    let y_result = solve_regularized_least_squares_with_workspace(
         &y_test_near,
         &y_sketch_target,
         regularization,
         least_squares,
-    )
-    .map_err(|error| SampleError::Provider(error.to_string()))?;
+        workspace,
+    );
+    workspace.recycle_panel_a(y_test_near);
+    workspace.recycle_panel_b(y_sketch_target);
+    let (y_near_by_target, y_extraction) =
+        y_result.map_err(|error| SampleError::Provider(error.to_string()))?;
     let mut target_by_near =
         DynArray::<Item, 2>::from_shape([target_indices.len(), near_indices.len()]);
     for near in 0..near_indices.len() {
@@ -289,15 +478,21 @@ where
             let conjugate_z = provider.z_mode() == ZMode::Adjoint;
             let z_test = block.z_test.as_ref().ok_or(SampleError::MissingZ)?;
             let z_sketch = block.z_sketch.as_ref().ok_or(SampleError::MissingZ)?;
-            let z_test_near = select_columns(z_test, near_indices, conjugate_z);
-            let z_sketch_target = select_columns(z_sketch, target_indices, conjugate_z);
-            solve_regularized_least_squares(
+            let mut z_test_near = workspace.take_panel_a([z_test.shape()[0], near_indices.len()]);
+            select_columns_into(z_test, near_columns, conjugate_z, &mut z_test_near);
+            let mut z_sketch_target =
+                workspace.take_panel_b([z_sketch.shape()[0], target_indices.len()]);
+            select_columns_into(z_sketch, target_columns, conjugate_z, &mut z_sketch_target);
+            let z_result = solve_regularized_least_squares_with_workspace(
                 &z_test_near,
                 &z_sketch_target,
                 regularization,
                 least_squares,
-            )
-            .map_err(|error| SampleError::Provider(error.to_string()))?
+                workspace,
+            );
+            workspace.recycle_panel_a(z_test_near);
+            workspace.recycle_panel_b(z_sketch_target);
+            z_result.map_err(|error| SampleError::Provider(error.to_string()))?
         }
         MatrixSymmetry::Symmetric | MatrixSymmetry::Hermitian => {
             let conjugate = symmetry == MatrixSymmetry::Hermitian;
@@ -334,7 +529,7 @@ pub fn compute_sampled_id<Item, Provider>(
     least_squares: RegularizedLeastSquaresMethod,
 ) -> Result<SampledIdResult<Item>, SampleError>
 where
-    Item: MatrixId + Gemm,
+    Item: MatrixId + Gemm + HermitianRankK,
     Item::Real: Into<Item>,
     Provider: SampleProvider<Item>,
 {
@@ -364,7 +559,7 @@ pub fn compute_sampled_id_with_combination<Item, Provider>(
     combination: IdCombination,
 ) -> Result<SampledIdResult<Item>, SampleError>
 where
-    Item: MatrixId + Gemm,
+    Item: MatrixId + Gemm + HermitianRankK,
     Item::Real: Into<Item>,
     Provider: SampleProvider<Item>,
 {
@@ -395,7 +590,37 @@ pub fn compute_sampled_id_with_combination_and_nullification<Item, Provider>(
     combination: IdCombination,
 ) -> Result<SampledIdResult<Item>, SampleError>
 where
-    Item: MatrixId + Gemm,
+    Item: MatrixId + Gemm + HermitianRankK,
+    Item::Real: Into<Item>,
+    Provider: SampleProvider<Item>,
+{
+    compute_sampled_id_with_combination_and_nullification_and_workspace(
+        provider,
+        sample_rows,
+        target_indices,
+        near_indices,
+        rank,
+        method,
+        nullification,
+        combination,
+        &mut RegularizedLeastSquaresWorkspace::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compute_sampled_id_with_combination_and_nullification_and_workspace<Item, Provider>(
+    provider: &Provider,
+    sample_rows: usize,
+    target_indices: &[usize],
+    near_indices: &[usize],
+    rank: IdRankSelection<Item::Real>,
+    method: IdMethod<Item::Real>,
+    nullification: NullificationMethod<Item::Real>,
+    combination: IdCombination,
+    workspace: &mut RegularizedLeastSquaresWorkspace<Item>,
+) -> Result<SampledIdResult<Item>, SampleError>
+where
+    Item: MatrixId + Gemm + HermitianRankK,
     Item::Real: Into<Item>,
     Provider: SampleProvider<Item>,
 {
@@ -408,10 +633,12 @@ where
     let resident = provider
         .resident_block()
         .filter(|block| block.rows() == sample_rows);
+    let (required_columns, compact_target, compact_near) =
+        compact_column_indices(target_indices, near_indices);
     let owned = if resident.is_none() {
         Some(
             provider
-                .read_block(0, sample_rows)
+                .read_columns(0, sample_rows, &required_columns)
                 .map_err(|error| SampleError::Provider(error.to_string()))?,
         )
     } else {
@@ -419,61 +646,93 @@ where
     };
     let block = resident.unwrap_or_else(|| owned.as_ref().expect("owned sample block is present"));
     block.validate()?;
-    if block.dimension() != provider.dimension() {
+    if resident.is_some() && block.dimension() != provider.dimension() {
         return Err(SampleError::InvalidShape(format!(
             "sample block dimension {} differs from provider dimension {}",
             block.dimension(),
             provider.dimension()
         )));
     }
-    let (y_panel, y_report) = nullified_panel(
-        &block.y_test,
-        &block.y_sketch,
-        target_indices,
-        near_indices,
-        false,
-        nullification,
-    )?;
-    // An adjoint-generated Z family is converted to the same plain-transpose
-    // algebra as historical nonsymmetric RSRS by conjugating tests and
-    // sketches together.
-    let z = if combination == IdCombination::YOnly {
-        None
+    let target_columns = if resident.is_some() {
+        target_indices
     } else {
-        let z_test = block.z_test.as_ref().ok_or(SampleError::MissingZ)?;
-        let z_sketch = block.z_sketch.as_ref().ok_or(SampleError::MissingZ)?;
-        let conjugate_z = provider.z_mode() == ZMode::Adjoint;
-        Some(nullified_panel(
-            z_test,
-            z_sketch,
-            target_indices,
-            near_indices,
+        &compact_target
+    };
+    let near_columns = if resident.is_some() {
+        near_indices
+    } else {
+        &compact_near
+    };
+    let conjugate_z = provider.z_mode() == ZMode::Adjoint;
+    let (combined, y_report, z_report) = match nullification {
+        NullificationMethod::Projection {
+            solver,
+            regularization,
+        } => projection_candidate(
+            block,
+            target_columns,
+            near_columns,
+            combination,
             conjugate_z,
-            nullification,
-        )?)
-    };
-    let (y_rows, z_rows) = match (combination, z.as_ref()) {
-        (IdCombination::YOnly, _) => (y_panel.shape()[0], 0),
-        (IdCombination::ZOnly, Some((panel, _))) => (0, panel.shape()[0]),
-        (IdCombination::Concat, Some((panel, _))) => (y_panel.shape()[0], panel.shape()[0]),
-        _ => unreachable!("Z-only and concatenated IDs require Z samples"),
-    };
-    let mut combined = DynArray::<Item, 2>::from_shape([y_rows + z_rows, target_indices.len()]);
-    if y_rows > 0 {
-        for row in 0..y_rows {
-            for column in 0..target_indices.len() {
-                combined[[row, column]] = y_panel[[row, column]];
+            solver,
+            regularization,
+            workspace,
+        )?,
+        _ => {
+            let y = if combination == IdCombination::ZOnly {
+                None
+            } else {
+                Some(nullified_panel(
+                    &block.y_test,
+                    &block.y_sketch,
+                    target_columns,
+                    near_columns,
+                    false,
+                    nullification,
+                    workspace,
+                )?)
+            };
+            // An adjoint-generated Z family is converted to the same plain-
+            // transpose algebra as historical nonsymmetric RSRS by
+            // conjugating tests and sketches together.
+            let z = if combination == IdCombination::YOnly {
+                None
+            } else {
+                let z_test = block.z_test.as_ref().ok_or(SampleError::MissingZ)?;
+                let z_sketch = block.z_sketch.as_ref().ok_or(SampleError::MissingZ)?;
+                Some(nullified_panel(
+                    z_test,
+                    z_sketch,
+                    target_columns,
+                    near_columns,
+                    conjugate_z,
+                    nullification,
+                    workspace,
+                )?)
+            };
+            match combination {
+                IdCombination::YOnly => {
+                    let (panel, report) = y.expect("Y-only ID has a Y panel");
+                    (panel, report, None)
+                }
+                IdCombination::ZOnly => {
+                    let (panel, report) = z.expect("Z-only ID has a Z panel");
+                    (panel, None, report)
+                }
+                IdCombination::Concat => {
+                    let (y_panel, y_report) = y.expect("concatenated ID has a Y panel");
+                    let (z_panel, z_report) = z.expect("concatenated ID has a Z panel");
+                    let y_rows = y_panel.shape()[0];
+                    let z_rows = z_panel.shape()[0];
+                    let mut combined =
+                        workspace.take_candidate([y_rows + z_rows, target_indices.len()]);
+                    copy_rows_into(&y_panel, &mut combined, 0);
+                    copy_rows_into(&z_panel, &mut combined, y_rows);
+                    (combined, y_report, z_report)
+                }
             }
         }
-    }
-    if z_rows > 0 {
-        let z_panel = &z.as_ref().expect("Z panel is present").0;
-        for row in 0..z_rows {
-            for column in 0..target_indices.len() {
-                combined[[y_rows + row, column]] = z_panel[[row, column]];
-            }
-        }
-    }
+    };
     if std::env::var("RSRS_TRACE_CANDIDATES").as_deref() == Ok("1") {
         let mut target_hash = 0xcbf2_9ce4_8422_2325u64;
         for &index in target_indices {
@@ -506,8 +765,106 @@ where
         id,
         nullified_panel: combined,
         y_projection: y_report,
-        z_projection: z.and_then(|(_, report)| report),
+        z_projection: z_report,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn projection_candidate<Item>(
+    block: &SampleBlock<Item>,
+    target_indices: &[usize],
+    near_indices: &[usize],
+    combination: IdCombination,
+    conjugate_z: bool,
+    solver: RegularizedLeastSquaresMethod,
+    regularization: Regularization<Item::Real>,
+    workspace: &mut RegularizedLeastSquaresWorkspace<Item>,
+) -> Result<
+    (
+        DynArray<Item, 2>,
+        Option<RegularizedLeastSquaresReport<Item::Real>>,
+        Option<RegularizedLeastSquaresReport<Item::Real>>,
+    ),
+    SampleError,
+>
+where
+    Item: MatrixId + Gemm + HermitianRankK,
+    Item::Real: Into<Item>,
+{
+    let sample_rows = block.rows();
+    let y_offset = 0;
+    let z_offset = if combination == IdCombination::Concat {
+        sample_rows
+    } else {
+        0
+    };
+    let families = if combination == IdCombination::Concat {
+        2
+    } else {
+        1
+    };
+    let mut candidate = workspace.take_candidate([families * sample_rows, target_indices.len()]);
+
+    let mut project_family =
+        |test: &DynArray<Item, 2>,
+         sketch: &DynArray<Item, 2>,
+         conjugate: bool,
+         row_offset: usize|
+         -> Result<Option<RegularizedLeastSquaresReport<Item::Real>>, SampleError> {
+            select_columns_into_row_block(
+                sketch,
+                target_indices,
+                conjugate,
+                &mut candidate,
+                row_offset,
+            );
+            if near_indices.is_empty() {
+                return Ok(None);
+            }
+            let mut near_test = workspace.take_panel_a([test.shape()[0], near_indices.len()]);
+            select_columns_into(test, near_indices, conjugate, &mut near_test);
+            let result = project_regularized_least_squares_row_block_with_workspace(
+                &near_test,
+                &mut candidate,
+                row_offset,
+                sample_rows,
+                regularization,
+                solver,
+                workspace,
+            );
+            workspace.recycle_panel_a(near_test);
+            result
+                .map(Some)
+                .map_err(|error| SampleError::Provider(error.to_string()))
+        };
+
+    let y_report = if combination == IdCombination::ZOnly {
+        None
+    } else {
+        project_family(&block.y_test, &block.y_sketch, false, y_offset)?
+    };
+    let z_report = if combination == IdCombination::YOnly {
+        None
+    } else {
+        let z_test = block.z_test.as_ref().ok_or(SampleError::MissingZ)?;
+        let z_sketch = block.z_sketch.as_ref().ok_or(SampleError::MissingZ)?;
+        project_family(z_test, z_sketch, conjugate_z, z_offset)?
+    };
+    Ok((candidate, y_report, z_report))
+}
+
+fn copy_rows_into<Item: RlstScalar>(
+    source: &DynArray<Item, 2>,
+    destination: &mut DynArray<Item, 2>,
+    first_row: usize,
+) {
+    assert_eq!(source.shape()[1], destination.shape()[1]);
+    assert!(first_row.saturating_add(source.shape()[0]) <= destination.shape()[0]);
+    for column in 0..source.shape()[1] {
+        for row in 0..source.shape()[0] {
+            destination[[first_row + row, column]] = source[[row, column]];
+        }
+    }
 }
 
 type NullifiedPanelResult<Item> = Result<
@@ -525,12 +882,12 @@ fn nullified_panel<Item>(
     near_indices: &[usize],
     conjugate: bool,
     nullification: NullificationMethod<Item::Real>,
+    workspace: &mut RegularizedLeastSquaresWorkspace<Item>,
 ) -> NullifiedPanelResult<Item>
 where
-    Item: MatrixId + Gemm,
+    Item: MatrixId + Gemm + HermitianRankK,
     Item::Real: Into<Item>,
 {
-    let near_test = select_columns(test, near_indices, conjugate);
     let mut target_sketch = select_columns(sketch, target_indices, conjugate);
     if near_indices.is_empty() {
         // Produce a report with a harmless zero-column solve only when needed;
@@ -542,34 +899,98 @@ where
             solver,
             regularization,
         } => {
-            let (coefficients, report) =
-                solve_regularized_least_squares(&near_test, &target_sketch, regularization, solver)
-                    .map_err(|error| SampleError::Provider(error.to_string()))?;
-            let projected = dot_blas!(near_test.r(), coefficients.r());
-            for row in 0..target_sketch.shape()[0] {
-                for column in 0..target_sketch.shape()[1] {
-                    target_sketch[[row, column]] -= projected[[row, column]];
-                }
-            }
+            let mut near_test = workspace.take_panel_a([test.shape()[0], near_indices.len()]);
+            select_columns_into(test, near_indices, conjugate, &mut near_test);
+            let projection_result = project_regularized_least_squares_with_workspace(
+                &near_test,
+                &mut target_sketch,
+                regularization,
+                solver,
+                workspace,
+            );
+            workspace.recycle_panel_a(near_test);
+            let report =
+                projection_result.map_err(|error| SampleError::Provider(error.to_string()))?;
             Ok((target_sketch, Some(report)))
         }
         NullificationMethod::Qr { tolerance } => {
-            let null = near_test
-                .null_space(tolerance, NullSpaceMethod::LeftQr)
-                .map_err(|error| SampleError::Provider(error.to_string()))?
-                .null_space_arr;
-            let null_adjoint = null.r().conj().transpose().eval();
-            Ok((dot_blas!(null_adjoint.r(), target_sketch.r()), None))
+            let near_test = select_columns(test, near_indices, conjugate);
+            let qr = near_test
+                .qr(EnablePivoting::Yes)
+                .map_err(|error| SampleError::Provider(error.to_string()))?;
+            let rank = qr.numerical_rank(tolerance);
+            qr.apply_q_in_place(
+                MqrSide::Left,
+                MqrTransMode::ConjugateTranspose,
+                &mut target_sketch,
+            )
+            .map_err(|error| SampleError::Provider(error.to_string()))?;
+            let mut nullified = DynArray::<Item, 2>::from_shape([
+                target_sketch.shape()[0] - rank,
+                target_sketch.shape()[1],
+            ]);
+            for column in 0..target_sketch.shape()[1] {
+                for row in rank..target_sketch.shape()[0] {
+                    nullified[[row - rank, column]] = target_sketch[[row, column]];
+                }
+            }
+            Ok((nullified, None))
         }
         NullificationMethod::Svd { tolerance } => {
-            // The left null space of A is the right null space of A^H.
-            let near_adjoint = near_test.r().conj().transpose().eval();
-            let null = near_adjoint
-                .null_space(tolerance, NullSpaceMethod::RightSvd)
-                .map_err(|error| SampleError::Provider(error.to_string()))?
-                .null_space_arr;
-            let null_adjoint = null.r().conj().transpose().eval();
-            Ok((dot_blas!(null_adjoint.r(), target_sketch.r()), None))
+            let near_test = select_columns(test, near_indices, conjugate);
+            let (singular_values, u) = near_test
+                .thin_left_singular_vectors()
+                .map_err(|error| SampleError::Provider(error.to_string()))?;
+            let maximum = singular_values
+                .iter_value()
+                .fold(Item::Real::zero(), num::Float::max);
+            let rank = if maximum == Item::Real::zero() {
+                0
+            } else {
+                singular_values
+                    .iter_value()
+                    .filter(|&value| value > tolerance * maximum)
+                    .count()
+            };
+            if rank == 0 {
+                return Ok((target_sketch, None));
+            }
+            if rank == target_sketch.shape()[0] {
+                return Ok((
+                    DynArray::<Item, 2>::from_shape([0, target_sketch.shape()[1]]),
+                    None,
+                ));
+            }
+
+            // Only the numerically significant left singular subspace is
+            // required. Its unpivoted QR provides packed reflectors for an
+            // orthonormal completion without constructing an s x s basis.
+            let mut u_rank = DynArray::<Item, 2>::from_shape([u.shape()[0], rank]);
+            for column in 0..rank {
+                for row in 0..u.shape()[0] {
+                    u_rank[[row, column]] = u[[row, column]];
+                }
+            }
+            drop(u);
+            let qr = u_rank
+                .qr(EnablePivoting::No)
+                .map_err(|error| SampleError::Provider(error.to_string()))?;
+            qr.apply_q_in_place(
+                MqrSide::Left,
+                MqrTransMode::ConjugateTranspose,
+                &mut target_sketch,
+            )
+            .map_err(|error| SampleError::Provider(error.to_string()))?;
+            let mut nullified = DynArray::<Item, 2>::from_shape([
+                target_sketch.shape()[0] - rank,
+                target_sketch.shape()[1],
+            ]);
+            for column in 0..target_sketch.shape()[1] {
+                for row in rank..target_sketch.shape()[0] {
+                    nullified[[row - rank, column]] = target_sketch[[row, column]];
+                }
+            }
+            Ok((nullified, None))
         }
     }
 }
@@ -580,19 +1001,136 @@ fn select_columns<Item: RlstScalar>(
     conjugate: bool,
 ) -> DynArray<Item, 2> {
     let mut result = DynArray::<Item, 2>::from_shape([source.shape()[0], indices.len()]);
-    for row in 0..source.shape()[0] {
-        for (local, &global) in indices.iter().enumerate() {
+    select_columns_into(source, indices, conjugate, &mut result);
+    result
+}
+
+fn select_columns_into<Item: RlstScalar>(
+    source: &DynArray<Item, 2>,
+    indices: &[usize],
+    conjugate: bool,
+    result: &mut DynArray<Item, 2>,
+) {
+    assert_eq!(result.shape(), [source.shape()[0], indices.len()]);
+    for (local, &global) in indices.iter().enumerate() {
+        for row in 0..source.shape()[0] {
             let value = source[[row, global]];
             result[[row, local]] = if conjugate { value.conj() } else { value };
         }
     }
-    result
+}
+
+fn select_columns_into_row_block<Item: RlstScalar>(
+    source: &DynArray<Item, 2>,
+    indices: &[usize],
+    conjugate: bool,
+    result: &mut DynArray<Item, 2>,
+    first_row: usize,
+) {
+    assert!(first_row.saturating_add(source.shape()[0]) <= result.shape()[0]);
+    assert_eq!(result.shape()[1], indices.len());
+    for (local, &global) in indices.iter().enumerate() {
+        for row in 0..source.shape()[0] {
+            let value = source[[row, global]];
+            result[[first_row + row, local]] = if conjugate { value.conj() } else { value };
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rlst::base_types::c64;
+    use rlst::{
+        base_types::c64, dense::linalg::lapack::null_space::NullSpaceMethod, dot_blas,
+        EvaluateArray,
+    };
+    use std::{cell::RefCell, io};
+
+    struct ColumnOnlyProvider {
+        block: SampleBlock<f64>,
+        requested: RefCell<Vec<Vec<usize>>>,
+    }
+
+    impl SampleProvider<f64> for ColumnOnlyProvider {
+        type Error = io::Error;
+        fn available_rows(&self) -> usize {
+            self.block.rows()
+        }
+        fn dimension(&self) -> usize {
+            self.block.dimension()
+        }
+        fn z_mode(&self) -> ZMode {
+            ZMode::Transpose
+        }
+        fn read_block(&self, _first: usize, _rows: usize) -> Result<SampleBlock<f64>, Self::Error> {
+            Err(io::Error::other("full-width read must not be used"))
+        }
+        fn read_columns(
+            &self,
+            first: usize,
+            rows: usize,
+            columns: &[usize],
+        ) -> Result<SampleBlock<f64>, Self::Error> {
+            assert_eq!(first, 0);
+            assert_eq!(rows, self.block.rows());
+            self.requested.borrow_mut().push(columns.to_vec());
+            Ok(copy_sample_columns(&self.block, columns))
+        }
+    }
+
+    #[test]
+    fn near_extraction_requests_only_required_global_columns() {
+        let mut identity = DynArray::<f64, 2>::from_shape([6, 6]);
+        for index in 0..6 {
+            identity[[index, index]] = 1.0;
+        }
+        let provider = ColumnOnlyProvider {
+            block: SampleBlock {
+                y_test: DynArray::new_from(&identity),
+                y_sketch: DynArray::new_from(&identity),
+                z_test: Some(DynArray::new_from(&identity)),
+                z_sketch: Some(identity),
+            },
+            requested: RefCell::new(Vec::new()),
+        };
+        let blocks = extract_sampled_near_blocks(
+            &provider,
+            6,
+            &[4, 5],
+            &[0, 1, 4, 5],
+            Regularization::none(),
+            RegularizedLeastSquaresMethod::Lu,
+        )
+        .unwrap();
+        assert_eq!(provider.requested.into_inner(), vec![vec![0, 1, 4, 5]]);
+        assert_eq!(blocks.target_by_near.shape(), [2, 4]);
+    }
+
+    #[test]
+    fn owned_provider_transfers_its_complete_block_once() {
+        let mut y_test = DynArray::<f64, 2>::from_shape([3, 4]);
+        let mut y_sketch = DynArray::<f64, 2>::from_shape([3, 4]);
+        for row in 0..3 {
+            for column in 0..4 {
+                y_test[[row, column]] = (10 * row + column) as f64;
+                y_sketch[[row, column]] = (100 + 10 * row + column) as f64;
+            }
+        }
+        let provider = OwnedSampleProvider::new(
+            SampleBlock {
+                y_test,
+                y_sketch,
+                z_test: None,
+                z_sketch: None,
+            },
+            ZMode::Transpose,
+        )
+        .unwrap();
+        let transferred = provider.read_block(0, 3).unwrap();
+        assert_eq!(transferred.y_test[[2, 3]], 23.0);
+        assert_eq!(transferred.y_sketch[[2, 3]], 123.0);
+        assert!(provider.read_block(0, 3).is_err());
+    }
 
     fn identity_y_provider(
         matrix: &DynArray<c64, 2>,
@@ -831,8 +1369,16 @@ mod tests {
         ] {
             // Using the near-test matrix itself as the target sketch must
             // vanish after applying an orthonormal basis of null(A^H).
-            let (nullified, report) =
-                nullified_panel(&test, &test, &indices, &indices, false, nullification).unwrap();
+            let (nullified, report) = nullified_panel(
+                &test,
+                &test,
+                &indices,
+                &indices,
+                false,
+                nullification,
+                &mut RegularizedLeastSquaresWorkspace::default(),
+            )
+            .unwrap();
             assert_eq!(nullified.shape(), [4, 3]);
             assert!(report.is_none());
             let maximum = nullified
@@ -841,6 +1387,62 @@ mod tests {
                 .fold(0.0_f64, f64::max);
             assert!(maximum < 1.0e-12, "left-null residual was {maximum:e}");
         }
+    }
+
+    #[test]
+    fn implicit_svd_nullification_matches_explicit_basis_gram_matrix() {
+        let mut test = DynArray::<c64, 2>::from_shape([9, 5]);
+        let mut sketch = DynArray::<c64, 2>::from_shape([9, 5]);
+        for row in 0..9 {
+            let x = (row + 1) as f64;
+            test[[row, 0]] = c64::new(1.0, 0.1 * x);
+            test[[row, 1]] = c64::new(0.2 * x, 1.0 - 0.03 * x * x);
+            test[[row, 2]] = c64::new(0.05 * x * x, -0.07 * x);
+            test[[row, 3]] = test[[row, 0]] - c64::new(0.5, 0.25) * test[[row, 2]];
+            test[[row, 4]] = c64::new(-0.3 * x, 0.02 * x * x);
+            for column in 0..5 {
+                sketch[[row, column]] = c64::new(
+                    0.11 * x * (column + 1) as f64,
+                    0.07 * (row + column + 1) as f64,
+                );
+            }
+        }
+        let near_indices = [0, 1, 2, 3];
+        let target_indices = [0, 1, 2, 3, 4];
+        let tolerance = 1.0e-12;
+
+        let (implicit, _) = nullified_panel(
+            &test,
+            &sketch,
+            &target_indices,
+            &near_indices,
+            false,
+            NullificationMethod::Svd { tolerance },
+            &mut RegularizedLeastSquaresWorkspace::default(),
+        )
+        .unwrap();
+
+        let near_test = select_columns(&test, &near_indices, false);
+        let target_sketch = select_columns(&sketch, &target_indices, false);
+        let near_adjoint = near_test.r().conj().transpose().eval();
+        let null = near_adjoint
+            .null_space(tolerance, NullSpaceMethod::RightSvd)
+            .unwrap()
+            .null_space_arr;
+        let explicit = dot_blas!(null.r().conj().transpose().eval().r(), target_sketch.r());
+
+        assert_eq!(implicit.shape(), explicit.shape());
+        let implicit_gram = dot_blas!(implicit.r().conj().transpose().eval().r(), implicit.r());
+        let explicit_gram = dot_blas!(explicit.r().conj().transpose().eval().r(), explicit.r());
+        let maximum_difference = implicit_gram
+            .iter_value()
+            .zip(explicit_gram.iter_value())
+            .map(|(left, right)| (left - right).norm())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            maximum_difference < 2.0e-11,
+            "implicit and explicit nullification Gram matrices differ by {maximum_difference:e}"
+        );
     }
 
     #[test]

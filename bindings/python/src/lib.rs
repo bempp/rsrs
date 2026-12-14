@@ -1,12 +1,23 @@
+#[cfg(feature = "hdf5-store")]
+use std::path::Path;
 use std::{mem, sync::OnceLock};
 
 use bempp_octree::{Octree, Point};
 use mpi::{environment::Threading, topology::SimpleCommunicator};
 use num_complex::Complex64;
-use numpy::{ndarray::Array2, IntoPyArray, PyArray2, PyReadonlyArray2};
-use pyo3::{exceptions::PyRuntimeError, prelude::*};
+use numpy::{ndarray::Array2, IntoPyArray, PyArray2, PyReadonlyArray1, PyReadonlyArray2};
+use pyo3::{
+    exceptions::{PyRuntimeError, PyValueError},
+    prelude::*,
+};
 use rlst::{dense::array::DynArray, RlstScalar};
+#[cfg(feature = "hdf5-store")]
+use rsrs::hdf5_workspace::Hdf5SampleWorkspace;
+#[cfg(feature = "hdf5-store")]
+use rsrs_core::configuration::AdaptiveWorkspaceConfiguration;
 use rsrs_core::dense_multilevel::{dense_levels_from_plan, DenseMultilevelFactorization};
+#[cfg(feature = "hdf5-store")]
+use rsrs_core::sample_workspace::MutableSampleWorkspace;
 use rsrs_core::{
     configuration::{
         IdAlgorithm, LeastSquaresAlgorithm, NullSpaceAlgorithm, RankSelection, RsrsConfiguration,
@@ -15,7 +26,7 @@ use rsrs_core::{
     factorized_operator::DenseFactorizedOperator,
     interpolative_decomposition::IdMethod,
     regularized_least_squares::{Regularization, RegularizedLeastSquaresMethod},
-    sampled_id::{InMemorySampleProvider, SampleBlock, ZMode},
+    sampled_id::{OwnedSampleProvider, SampleBlock, ZMode},
     sampled_multilevel::SampledMultilevelFactorization,
     sampled_options::{
         ExtractionOptions, NullificationMethod, PivotOptions, SampledFactorizationOptions,
@@ -25,14 +36,193 @@ use rsrs_core::{
 use rsrs_octree::{
     fixed_rank_plan_from_octree_with_budget_options, tolerance_plan_from_octree_with_options,
 };
-use rsrs_samples::{generate_complex, generate_real, GeneratorSpec, TestDistribution, TestFamily};
 #[cfg(feature = "hdf5-store")]
+use rsrs_samples::hdf5_store::Hdf5SketchCache;
 use rsrs_samples::{
-    hdf5_store::{Hdf5SketchCache, SketchBlock},
-    ZMode as CacheZMode,
+    generate_complex, generate_complex_indexed, generate_real, generate_real_indexed,
+    GeneratorSpec, TestDistribution, TestFamily, GENERATOR_VERSION,
 };
 
 static MPI_INITIALIZED: OnceLock<Result<(), String>> = OnceLock::new();
+
+#[cfg(feature = "hdf5-store")]
+trait Hdf5WorkspaceScalar: RlstScalar {
+    type Workspace: MutableSampleWorkspace<Self>;
+
+    fn create_workspace(
+        raw: &Path,
+        workspace: &Path,
+        rows: usize,
+        block_columns: usize,
+        budget_bytes: usize,
+    ) -> Result<Self::Workspace, String>
+    where
+        Self: Sized;
+
+    fn configure_adaptive(
+        workspace: &mut Self::Workspace,
+        configuration: Option<AdaptiveWorkspaceConfiguration>,
+    );
+}
+
+#[cfg(feature = "hdf5-store")]
+impl Hdf5WorkspaceScalar for f64 {
+    type Workspace = Hdf5SampleWorkspace<Self>;
+
+    fn create_workspace(
+        raw: &Path,
+        workspace: &Path,
+        rows: usize,
+        block_columns: usize,
+        budget_bytes: usize,
+    ) -> Result<Self::Workspace, String> {
+        Hdf5SampleWorkspace::create_real(raw, workspace, rows, block_columns, budget_bytes)
+            .map_err(|error| error.to_string())
+    }
+
+    fn configure_adaptive(
+        workspace: &mut Self::Workspace,
+        configuration: Option<AdaptiveWorkspaceConfiguration>,
+    ) {
+        if let Some(configuration) = configuration {
+            workspace.configure_adaptive_memory(configuration);
+        }
+    }
+}
+
+#[cfg(feature = "hdf5-store")]
+impl Hdf5WorkspaceScalar for Complex64 {
+    type Workspace = Hdf5SampleWorkspace<Self>;
+
+    fn create_workspace(
+        raw: &Path,
+        workspace: &Path,
+        rows: usize,
+        block_columns: usize,
+        budget_bytes: usize,
+    ) -> Result<Self::Workspace, String> {
+        Hdf5SampleWorkspace::create_complex(raw, workspace, rows, block_columns, budget_bytes)
+            .map_err(|error| error.to_string())
+    }
+
+    fn configure_adaptive(
+        workspace: &mut Self::Workspace,
+        configuration: Option<AdaptiveWorkspaceConfiguration>,
+    ) {
+        if let Some(configuration) = configuration {
+            workspace.configure_adaptive_memory(configuration);
+        }
+    }
+}
+
+fn test_distribution(name: &str) -> PyResult<TestDistribution> {
+    match name.trim().to_ascii_lowercase().replace(['-', '_'], "").as_str() {
+        "gaussian" | "realstandardnormal" => Ok(TestDistribution::Gaussian),
+        "circularcomplexgaussian" | "circularcomplexstandardnormal" => {
+            Ok(TestDistribution::CircularComplexGaussian)
+        }
+        "sparsejl" => Ok(TestDistribution::SparseJl),
+        "complexsparsejl" => Ok(TestDistribution::ComplexSparseJl),
+        "srht" => Ok(TestDistribution::Srht),
+        _ => Err(PyValueError::new_err(format!(
+            "unknown test distribution {name:?}; expected Gaussian, CircularComplexGaussian, SparseJL, ComplexSparseJL, or SRHT"
+        ))),
+    }
+}
+
+fn test_family(name: &str) -> PyResult<TestFamily> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "y" | "y_test" => Ok(TestFamily::Y),
+        "z" | "z_test" => Ok(TestFamily::Z),
+        _ => Err(PyValueError::new_err("test family must be 'y' or 'z'")),
+    }
+}
+
+/// Generate a canonical row block shared by Rust and Python sampling.
+#[pyfunction]
+#[pyo3(signature = (distribution, seed, family, row_offset, rows, columns, complex_output=false, sparse_inverse_density=8, generator_version=GENERATOR_VERSION))]
+fn generate_test_rows<'py>(
+    py: Python<'py>,
+    distribution: &str,
+    seed: u64,
+    family: &str,
+    row_offset: usize,
+    rows: usize,
+    columns: usize,
+    complex_output: bool,
+    sparse_inverse_density: u32,
+    generator_version: u32,
+) -> PyResult<Bound<'py, PyAny>> {
+    let mut specification =
+        GeneratorSpec::new(seed, test_family(family)?, test_distribution(distribution)?)
+            .with_sparse_inverse_density(sparse_inverse_density);
+    specification.version = generator_version;
+    if complex_output {
+        let values = generate_complex(&specification, row_offset, rows, columns)
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        Ok(Array2::from_shape_vec((rows, columns), values)
+            .expect("generated shape is valid")
+            .into_pyarray_bound(py)
+            .into_any())
+    } else {
+        let values = generate_real(&specification, row_offset, rows, columns)
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        Ok(Array2::from_shape_vec((rows, columns), values)
+            .expect("generated shape is valid")
+            .into_pyarray_bound(py)
+            .into_any())
+    }
+}
+
+/// Regenerate an arbitrary test submatrix in global coordinates. This is the
+/// entry point used by tree-independent block caches.
+#[pyfunction]
+#[pyo3(signature = (distribution, seed, family, row_indices, column_indices, matrix_columns, complex_output=false, sparse_inverse_density=8, generator_version=GENERATOR_VERSION))]
+#[allow(clippy::too_many_arguments)]
+fn generate_test_entries<'py>(
+    py: Python<'py>,
+    distribution: &str,
+    seed: u64,
+    family: &str,
+    row_indices: PyReadonlyArray1<'_, usize>,
+    column_indices: PyReadonlyArray1<'_, usize>,
+    matrix_columns: usize,
+    complex_output: bool,
+    sparse_inverse_density: u32,
+    generator_version: u32,
+) -> PyResult<Bound<'py, PyAny>> {
+    let rows = row_indices.as_slice()?.to_vec();
+    let columns = column_indices.as_slice()?.to_vec();
+    let mut specification =
+        GeneratorSpec::new(seed, test_family(family)?, test_distribution(distribution)?)
+            .with_sparse_inverse_density(sparse_inverse_density);
+    specification.version = generator_version;
+    if complex_output {
+        let values = generate_complex_indexed(
+            &specification,
+            rows.iter().copied(),
+            columns.iter().copied(),
+            matrix_columns,
+        )
+        .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        Ok(Array2::from_shape_vec((rows.len(), columns.len()), values)
+            .expect("generated shape is valid")
+            .into_pyarray_bound(py)
+            .into_any())
+    } else {
+        let values = generate_real_indexed(
+            &specification,
+            rows.iter().copied(),
+            columns.iter().copied(),
+            matrix_columns,
+        )
+        .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        Ok(Array2::from_shape_vec((rows.len(), columns.len()), values)
+            .expect("generated shape is valid")
+            .into_pyarray_bound(py)
+            .into_any())
+    }
+}
 
 fn ensure_mpi() -> Result<(), String> {
     MPI_INITIALIZED
@@ -114,83 +304,17 @@ where
     let view = source.as_array();
     let (rows, columns) = view.dim();
     let mut result = DynArray::<Item, 2>::from_shape([rows, columns]);
-    for row in 0..rows {
-        for column in 0..columns {
-            result[[row, column]] = view[[row, column]];
+    const TILE: usize = 32;
+    for row_start in (0..rows).step_by(TILE) {
+        for column_start in (0..columns).step_by(TILE) {
+            for row in row_start..(row_start + TILE).min(rows) {
+                for column in column_start..(column_start + TILE).min(columns) {
+                    result[[row, column]] = view[[row, column]];
+                }
+            }
         }
     }
     result
-}
-
-#[cfg(feature = "hdf5-store")]
-fn row_major_array<Item: RlstScalar>(
-    values: Vec<Item>,
-    rows: usize,
-    columns: usize,
-) -> DynArray<Item, 2> {
-    assert_eq!(values.len(), rows * columns);
-    let mut result = DynArray::<Item, 2>::from_shape([rows, columns]);
-    for row in 0..rows {
-        for column in 0..columns {
-            result[[row, column]] = values[row * columns + column];
-        }
-    }
-    result
-}
-
-#[cfg(feature = "hdf5-store")]
-trait Hdf5Scalar: RlstScalar {
-    fn read_hdf5(cache: &Hdf5SketchCache, rows: usize) -> Result<SampleBlock<Self>, String>;
-}
-
-#[cfg(feature = "hdf5-store")]
-impl Hdf5Scalar for f64 {
-    fn read_hdf5(cache: &Hdf5SketchCache, rows: usize) -> Result<SampleBlock<Self>, String> {
-        match cache
-            .read_block(0, rows)
-            .map_err(|error| error.to_string())?
-        {
-            SketchBlock::Real {
-                y_test,
-                y_sketch,
-                z_test,
-                z_sketch,
-                rows,
-                columns,
-            } => Ok(SampleBlock {
-                y_test: row_major_array(y_test, rows, columns),
-                y_sketch: row_major_array(y_sketch, rows, columns),
-                z_test: z_test.map(|values| row_major_array(values, rows, columns)),
-                z_sketch: z_sketch.map(|values| row_major_array(values, rows, columns)),
-            }),
-            SketchBlock::Complex { .. } => Err("complex cache opened by a real session".into()),
-        }
-    }
-}
-
-#[cfg(feature = "hdf5-store")]
-impl Hdf5Scalar for Complex64 {
-    fn read_hdf5(cache: &Hdf5SketchCache, rows: usize) -> Result<SampleBlock<Self>, String> {
-        match cache
-            .read_block(0, rows)
-            .map_err(|error| error.to_string())?
-        {
-            SketchBlock::Complex {
-                y_test,
-                y_sketch,
-                z_test,
-                z_sketch,
-                rows,
-                columns,
-            } => Ok(SampleBlock {
-                y_test: row_major_array(y_test, rows, columns),
-                y_sketch: row_major_array(y_sketch, rows, columns),
-                z_test: z_test.map(|values| row_major_array(values, rows, columns)),
-                z_sketch: z_sketch.map(|values| row_major_array(values, rows, columns)),
-            }),
-            SketchBlock::Real { .. } => Err("real cache opened by a complex session".into()),
-        }
-    }
 }
 
 fn numpy_array<'py, Item: RlstScalar + numpy::Element>(
@@ -222,7 +346,7 @@ impl CanonicalTestScalar for f64 {
         columns: usize,
     ) -> Result<Vec<Self>, String> {
         generate_real(
-            &GeneratorSpec::new(seed, family, TestDistribution::RealStandardNormal),
+            &GeneratorSpec::new(seed, family, TestDistribution::Gaussian),
             0,
             rows,
             columns,
@@ -239,11 +363,7 @@ impl CanonicalTestScalar for Complex64 {
         columns: usize,
     ) -> Result<Vec<Self>, String> {
         generate_complex(
-            &GeneratorSpec::new(
-                seed,
-                family,
-                TestDistribution::CircularComplexStandardNormal,
-            ),
+            &GeneratorSpec::new(seed, family, TestDistribution::CircularComplexGaussian),
             0,
             rows,
             columns,
@@ -260,9 +380,14 @@ fn canonical_test_array<Item: CanonicalTestScalar>(
 ) -> Result<DynArray<Item, 2>, String> {
     let values = Item::generate_tests(seed, family, rows, columns)?;
     let mut result = DynArray::<Item, 2>::from_shape([rows, columns]);
-    for row in 0..rows {
-        for column in 0..columns {
-            result[[row, column]] = values[row * columns + column];
+    const TILE: usize = 32;
+    for row_start in (0..rows).step_by(TILE) {
+        for column_start in (0..columns).step_by(TILE) {
+            for row in row_start..(row_start + TILE).min(rows) {
+                for column in column_start..(column_start + TILE).min(columns) {
+                    result[[row, column]] = values[row * columns + column];
+                }
+            }
         }
     }
     Ok(result)
@@ -306,14 +431,7 @@ macro_rules! binding {
         }
 
         impl $session {
-            fn factorize_block(
-                &self,
-                block: SampleBlock<$item>,
-                z_mode: ZMode,
-            ) -> PyResult<$factors> {
-                let rows = block.rows();
-                let provider = InMemorySampleProvider::new(block, z_mode)
-                    .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+            fn factorization_options(&self) -> SampledFactorizationOptions<$item> {
                 let regularization =
                     |configuration: &rsrs_core::configuration::RegularizationConfiguration| {
                         Regularization {
@@ -334,7 +452,7 @@ macro_rules! binding {
                         tolerance: self.options.null_space.tolerance as $real,
                     },
                 };
-                let numerics = SampledFactorizationOptions {
+                SampledFactorizationOptions {
                     nullification,
                     near_extraction: ExtractionOptions {
                         solver: least_squares(self.options.near_extraction.solver),
@@ -356,14 +474,60 @@ macro_rules! binding {
                         method: self.options.diagonal_pivot.method,
                         shift: self.options.diagonal_pivot.shift as $real,
                     },
-                };
+                    snapshot_tile_columns: self.options.sampling.snapshot_tile_columns,
+                    maximum_batch_workspace_bytes: self
+                        .options
+                        .sampling
+                        .effective_maximum_batch_workspace_bytes(),
+                    tile_scheduling_policy: self.options.sampling.tile_scheduling_policy,
+                    reuse_worker_workspaces: self.options.sampling.reuse_worker_workspaces,
+                    rayon_threads_by_level: self.options.threads.rayon_threads_by_level.clone(),
+                }
+            }
+
+            fn factorize_block(
+                &self,
+                block: SampleBlock<$item>,
+                z_mode: ZMode,
+            ) -> PyResult<$factors> {
+                let rows = block.rows();
+                let provider = OwnedSampleProvider::new(block, z_mode)
+                    .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
                 let (factors, report) =
                     SampledMultilevelFactorization::factorize_planned_with_report_and_options(
                         &provider,
                         rows,
                         &self.plan,
                         id_method(&self.options),
-                        numerics,
+                        self.factorization_options(),
+                        self.options.threads.rayon_threads,
+                        self.options.symmetry,
+                    )
+                    .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+                let report_json = serde_json::to_string_pretty(&report)
+                    .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+                Ok($factors {
+                    factors: $backend::Sampled(factors),
+                    report_json,
+                })
+            }
+
+            #[cfg(feature = "hdf5-store")]
+            fn factorize_workspace<Workspace>(
+                &self,
+                workspace: &mut Workspace,
+                rows: usize,
+            ) -> PyResult<$factors>
+            where
+                Workspace: MutableSampleWorkspace<$item>,
+            {
+                let (factors, report) = SampledMultilevelFactorization::
+                    factorize_planned_workspace_with_report_and_options(
+                        workspace,
+                        rows,
+                        &self.plan,
+                        id_method(&self.options),
+                        self.factorization_options(),
                         self.options.threads.rayon_threads,
                         self.options.symmetry,
                     )
@@ -538,12 +702,21 @@ macro_rules! binding {
             /// Only the configured/required prefix is loaded; no NumPy copy of
             /// the cache is created in the Python process.
             #[cfg(feature = "hdf5-store")]
-            #[pyo3(signature = (path, quick_validate=true))]
+            #[pyo3(signature = (
+                path,
+                quick_validate=true,
+                working_directory=None,
+                memory_budget_bytes=None,
+                block_columns=None
+            ))]
             fn factorize_hdf5(
                 &self,
                 py: Python<'_>,
                 path: &str,
                 quick_validate: bool,
+                working_directory: Option<&str>,
+                memory_budget_bytes: Option<usize>,
+                block_columns: Option<usize>,
             ) -> PyResult<$factors> {
                 let cache = Hdf5SketchCache::open(path)
                     .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
@@ -560,14 +733,54 @@ macro_rules! binding {
                         .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
                 }
                 let rows = self.selected_sample_rows(cache.committed_rows())?;
-                let z_mode = match cache.metadata().z_mode.unwrap_or(CacheZMode::Transpose) {
-                    CacheZMode::Transpose => ZMode::Transpose,
-                    CacheZMode::Adjoint => ZMode::Adjoint,
-                };
+                drop(cache);
+                let memory_budget_bytes = memory_budget_bytes
+                    .unwrap_or(self.options.sampling.workspace_memory_bytes);
+                let block_columns =
+                    block_columns.unwrap_or(self.options.sampling.workspace_block_columns);
+                if memory_budget_bytes == 0 || block_columns == 0 {
+                    return Err(PyValueError::new_err(
+                        "memory_budget_bytes and block_columns must be positive",
+                    ));
+                }
+                let raw_path = std::path::PathBuf::from(path);
+                let cleanup_workspace = working_directory.is_none();
+                let workspace_path = working_directory.map(std::path::PathBuf::from).unwrap_or_else(
+                    || {
+                        let nonce = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_nanos();
+                        std::env::temp_dir().join(format!(
+                            "rsrs-working-{}-{nonce}",
+                            std::process::id()
+                        ))
+                    },
+                );
                 py.allow_threads(move || {
-                    let block = <$item as Hdf5Scalar>::read_hdf5(&cache, rows)
-                        .map_err(PyRuntimeError::new_err)?;
-                    self.factorize_block(block, z_mode)
+                    let mut workspace = <$item as Hdf5WorkspaceScalar>::create_workspace(
+                        &raw_path,
+                        &workspace_path,
+                        rows,
+                        block_columns,
+                        memory_budget_bytes,
+                    )
+                    .map_err(PyRuntimeError::new_err)?;
+                    <$item as Hdf5WorkspaceScalar>::configure_adaptive(
+                        &mut workspace,
+                        self.options.sampling.adaptive_workspace.clone(),
+                    );
+                    let result = self.factorize_workspace(&mut workspace, rows);
+                    drop(workspace);
+                    if result.is_ok() && cleanup_workspace {
+                        std::fs::remove_dir_all(&workspace_path).map_err(|error| {
+                            PyRuntimeError::new_err(format!(
+                                "factorization succeeded but temporary sample workspace {} could not be removed: {error}",
+                                workspace_path.display()
+                            ))
+                        })?;
+                    }
+                    result
                 })
             }
         }
@@ -621,6 +834,8 @@ binding!(
 
 #[pymodule]
 fn _bempp_rsrs(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_function(wrap_pyfunction!(generate_test_rows, module)?)?;
+    module.add_function(wrap_pyfunction!(generate_test_entries, module)?)?;
     module.add_class::<RsrsSessionF64>()?;
     module.add_class::<RsrsSessionC64>()?;
     module.add_class::<RsrsFactorsF64>()?;

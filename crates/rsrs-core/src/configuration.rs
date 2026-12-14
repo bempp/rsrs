@@ -12,6 +12,7 @@ use crate::{
 pub enum RankSelection {
     Fixed { rank: usize },
     Tolerance { tolerance: f64 },
+    FrobeniusTolerance { tolerance: f64 },
     ToleranceWithMinimumRank { tolerance: f64, minimum_rank: usize },
     ToleranceWithMaximumRank { tolerance: f64, maximum_rank: usize },
 }
@@ -26,6 +27,18 @@ pub enum ParentRankPolicy {
     Average,
     Midpoint,
     Tolerance,
+}
+
+/// Scheduling policy used after an independent joint batch has been split
+/// into immutable sample-snapshot tiles.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TileSchedulingPolicy {
+    /// Keep as many box tasks runnable as the temporary-memory ceiling allows.
+    #[default]
+    ParallelismFirst,
+    /// Keep only one snapshot tile resident at a time.
+    MemoryFirst,
 }
 
 impl Default for RankSelection {
@@ -193,6 +206,36 @@ pub struct SamplingConfiguration {
     pub fail_if_insufficient: bool,
     /// Historical fixed-rank runs use the smallest safe prefix for each box.
     pub fixed_rank_mode: FixedRankSamplingMode,
+    /// Maximum number of bytes retained by the mutable HDF5/LRU sample
+    /// workspace. Temporary joint-batch panels are accounted separately in
+    /// the factorization report.
+    pub workspace_memory_bytes: usize,
+    /// Number of active sample columns stored in each mutable workspace block.
+    pub workspace_block_columns: usize,
+    /// When present, resize the LRU budget at level boundaries to stay within
+    /// an overall process-memory target. The fixed `workspace_memory_bytes`
+    /// value remains the default and the initial budget.
+    pub adaptive_workspace: Option<AdaptiveWorkspaceConfiguration>,
+    /// Advanced override for the number of columns materialized in one
+    /// immutable batch snapshot tile. Normal configurations should leave this
+    /// unset and specify a temporary-memory budget instead.
+    pub snapshot_tile_columns: Option<usize>,
+    /// Advanced temporary-memory cap in raw bytes. This is retained for legacy
+    /// configurations and takes precedence over `maximum_batch_workspace_gib`.
+    pub maximum_batch_workspace_bytes: Option<usize>,
+    /// Human-readable temporary-memory cap in GiB. RSRS converts this to an
+    /// appropriate tile width from the sample rows, scalar size, and number of
+    /// sample families. `None` privileges maximum parallelism.
+    pub maximum_batch_workspace_gib: Option<f64>,
+    /// Fraction of the memory available to this process to use for concurrent
+    /// snapshot tiles. This is the preferred portable setting for new jobs.
+    /// It is ignored when an explicit byte/GiB cap is supplied.
+    pub maximum_batch_workspace_fraction: Option<f64>,
+    /// Control whether tiled batches privilege concurrent box work or the
+    /// smallest possible resident snapshot set.
+    pub tile_scheduling_policy: TileSchedulingPolicy,
+    /// Recycle numerical panels and factorizations within each Rayon worker.
+    pub reuse_worker_workspaces: bool,
 }
 
 impl Default for SamplingConfiguration {
@@ -205,6 +248,174 @@ impl Default for SamplingConfiguration {
             validate_before_factorization: true,
             fail_if_insufficient: true,
             fixed_rank_mode: FixedRankSamplingMode::PerLevel,
+            workspace_memory_bytes: 4_294_967_296,
+            workspace_block_columns: 256,
+            adaptive_workspace: None,
+            snapshot_tile_columns: None,
+            maximum_batch_workspace_bytes: None,
+            maximum_batch_workspace_gib: None,
+            maximum_batch_workspace_fraction: None,
+            tile_scheduling_policy: TileSchedulingPolicy::ParallelismFirst,
+            reuse_worker_workspaces: true,
+        }
+    }
+}
+
+impl SamplingConfiguration {
+    pub fn effective_maximum_batch_workspace_bytes(&self) -> Option<usize> {
+        self.maximum_batch_workspace_bytes.or_else(|| {
+            self.maximum_batch_workspace_gib
+                .and_then(|gib| {
+                    if !gib.is_finite() || gib <= 0.0 {
+                        None
+                    } else {
+                        Some((gib * 1024.0 * 1024.0 * 1024.0).min(usize::MAX as f64) as usize)
+                    }
+                })
+                .or_else(|| {
+                    self.maximum_batch_workspace_fraction.and_then(|fraction| {
+                        if !fraction.is_finite() || !(0.0..=1.0).contains(&fraction) {
+                            return None;
+                        }
+                        available_memory_bytes().map(|available| {
+                            ((available as f64) * fraction).min(usize::MAX as f64) as usize
+                        })
+                    })
+                })
+        })
+    }
+}
+
+/// Best-effort memory limit visible to the process. On Linux this prefers the
+/// cgroup limit (which is what Slurm containers enforce), then MemAvailable;
+/// other platforms fall back to `sysconf`.
+fn available_memory_bytes() -> Option<usize> {
+    #[cfg(target_os = "linux")]
+    {
+        for path in [
+            "/sys/fs/cgroup/memory.max",
+            "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+        ] {
+            if let Ok(value) = std::fs::read_to_string(path) {
+                let value = value.trim();
+                if value != "max" {
+                    if let Ok(bytes) = value.parse::<u128>() {
+                        if bytes > 0 && bytes < usize::MAX as u128 {
+                            return Some(bytes as usize);
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") {
+            if let Some(bytes) = meminfo.lines().find_map(|line| {
+                line.strip_prefix("MemAvailable:")
+                    .and_then(|value| value.split_whitespace().next())
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .map(|kib| kib.saturating_mul(1024) as usize)
+            }) {
+                return Some(bytes);
+            }
+        }
+    }
+    #[cfg(unix)]
+    unsafe {
+        let pages = libc::sysconf(libc::_SC_PHYS_PAGES);
+        let page_size = libc::sysconf(libc::_SC_PAGESIZE);
+        if pages > 0 && page_size > 0 {
+            return (pages as u128)
+                .checked_mul(page_size as u128)
+                .and_then(|bytes| usize::try_from(bytes).ok());
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AdaptiveWorkspaceConfiguration {
+    /// Desired upper bound for the complete process, not merely the LRU.
+    pub total_memory_bytes: usize,
+    /// Memory deliberately left available for allocator, BLAS, HDF5 and
+    /// estimation error.
+    pub safety_reserve_bytes: usize,
+    pub minimum_cache_bytes: usize,
+    pub maximum_cache_bytes: Option<usize>,
+}
+
+impl Default for AdaptiveWorkspaceConfiguration {
+    fn default() -> Self {
+        Self {
+            total_memory_bytes: 0,
+            safety_reserve_bytes: 2_147_483_648,
+            minimum_cache_bytes: 67_108_864,
+            maximum_cache_bytes: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IoConfiguration {
+    /// Overlap HDF5 reads and dirty-block writes with numerical work.
+    pub asynchronous: bool,
+    pub prefetch_blocks: usize,
+    pub writeback_queue_depth: usize,
+    /// Bound HDF5's own chunk cache so it does not duplicate the RSRS LRU.
+    pub hdf5_chunk_cache_bytes: usize,
+}
+
+impl Default for IoConfiguration {
+    fn default() -> Self {
+        Self {
+            asynchronous: false,
+            prefetch_blocks: 2,
+            writeback_queue_depth: 2,
+            hdf5_chunk_cache_bytes: 8_388_608,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum CheckpointPolicy {
+    FullLevel,
+    DeltaChain { maximum_deltas: usize },
+}
+
+impl Default for CheckpointPolicy {
+    fn default() -> Self {
+        Self::FullLevel
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FactorStorageMode {
+    InMemory,
+    DiskBacked,
+    Hybrid,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FactorStorageConfiguration {
+    pub mode: FactorStorageMode,
+    /// Per-run directory. Required by disk-backed and hybrid modes.
+    pub directory: Option<String>,
+    /// LRU allowance used when applying disk-backed factors.
+    pub apply_cache_bytes: usize,
+    /// Number of most recently completed levels retained by hybrid mode.
+    pub resident_levels: usize,
+}
+
+impl Default for FactorStorageConfiguration {
+    fn default() -> Self {
+        Self {
+            mode: FactorStorageMode::InMemory,
+            directory: None,
+            apply_cache_bytes: 1_073_741_824,
+            resident_levels: 1,
         }
     }
 }
@@ -214,6 +425,8 @@ impl Default for SamplingConfiguration {
 pub struct ThreadConfiguration {
     pub rayon_threads: usize,
     pub blas_threads: usize,
+    /// Optional per-level Rayon counts. `None` preserves the fixed legacy pool.
+    pub rayon_threads_by_level: Option<Vec<usize>>,
 }
 
 impl Default for ThreadConfiguration {
@@ -221,6 +434,7 @@ impl Default for ThreadConfiguration {
         Self {
             rayon_threads: 1,
             blas_threads: 1,
+            rayon_threads_by_level: None,
         }
     }
 }
@@ -231,13 +445,16 @@ pub struct RsrsConfiguration {
     pub tree: TreeConfiguration,
     pub sampling: SamplingConfiguration,
     pub threads: ThreadConfiguration,
+    pub io: IoConfiguration,
+    pub checkpoint: CheckpointPolicy,
+    pub factor_storage: FactorStorageConfiguration,
     pub rank: RankSelection,
     pub parent_rank_policy: ParentRankPolicy,
     pub id_algorithm: IdAlgorithm,
     pub srrqr_coefficient_bound: f64,
     pub symmetry: MatrixSymmetry,
-    /// How independent joint cycles are grouped. The default reproduces the
-    /// historical active-box near-field coloring.
+    /// How independent joint cycles are grouped. The default includes passive
+    /// and carried boxes in near-field conflicts.
     pub batching_strategy: BatchingStrategy,
     pub null_space: NullSpaceConfiguration,
     pub near_extraction: ExtractionConfiguration,
@@ -252,12 +469,15 @@ impl Default for RsrsConfiguration {
             tree: TreeConfiguration::default(),
             sampling: SamplingConfiguration::default(),
             threads: ThreadConfiguration::default(),
+            io: IoConfiguration::default(),
+            checkpoint: CheckpointPolicy::default(),
+            factor_storage: FactorStorageConfiguration::default(),
             rank: RankSelection::default(),
             parent_rank_policy: ParentRankPolicy::default(),
             id_algorithm: IdAlgorithm::Rrqr,
             srrqr_coefficient_bound: 2.0,
             symmetry: MatrixSymmetry::General,
-            batching_strategy: BatchingStrategy::HistoricalActiveNearFields,
+            batching_strategy: BatchingStrategy::ConservativeDisjointNearFields,
             null_space: NullSpaceConfiguration::default(),
             near_extraction: ExtractionConfiguration::default(),
             diagonal_extraction: ExtractionConfiguration::default(),
@@ -284,7 +504,82 @@ mod tests {
         );
         assert_eq!(
             options.batching_strategy,
-            BatchingStrategy::HistoricalActiveNearFields
+            BatchingStrategy::ConservativeDisjointNearFields
         );
+    }
+
+    #[test]
+    fn frobenius_tolerance_is_available_in_json_configuration() {
+        let options: RsrsConfiguration =
+            serde_json::from_str(r#"{"rank":{"type":"frobenius_tolerance","tolerance":0.001}}"#)
+                .unwrap();
+        assert_eq!(
+            options.rank,
+            RankSelection::FrobeniusTolerance { tolerance: 1.0e-3 }
+        );
+    }
+
+    #[test]
+    fn storage_policies_are_json_configurable_without_changing_defaults() {
+        let defaults = RsrsConfiguration::default();
+        assert!(defaults.sampling.adaptive_workspace.is_none());
+        assert!(defaults.sampling.maximum_batch_workspace_bytes.is_none());
+        assert!(defaults.sampling.maximum_batch_workspace_gib.is_none());
+        assert!(defaults.sampling.maximum_batch_workspace_fraction.is_none());
+        assert_eq!(
+            defaults.sampling.tile_scheduling_policy,
+            TileSchedulingPolicy::ParallelismFirst
+        );
+        assert_eq!(defaults.factor_storage.mode, FactorStorageMode::InMemory);
+        assert_eq!(defaults.checkpoint, CheckpointPolicy::FullLevel);
+
+        let options: RsrsConfiguration = serde_json::from_str(
+            r#"{
+                "sampling": {
+                    "adaptive_workspace": {
+                        "total_memory_bytes": 107374182400,
+                        "safety_reserve_bytes": 8589934592,
+                        "minimum_cache_bytes": 67108864,
+                        "maximum_cache_bytes": 17179869184
+                    },
+                    "snapshot_tile_columns": 512,
+                    "maximum_batch_workspace_gib": 32,
+                    "maximum_batch_workspace_fraction": 0.6,
+                    "tile_scheduling_policy": "memory_first"
+                },
+                "io": {"asynchronous": true},
+                "checkpoint": {"type": "delta_chain", "maximum_deltas": 3},
+                "factor_storage": {
+                    "mode": "disk_backed",
+                    "directory": "/tmp/factors"
+                }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            options
+                .sampling
+                .adaptive_workspace
+                .as_ref()
+                .unwrap()
+                .total_memory_bytes,
+            107_374_182_400
+        );
+        assert_eq!(options.sampling.snapshot_tile_columns, Some(512));
+        assert_eq!(options.sampling.maximum_batch_workspace_fraction, Some(0.6));
+        assert_eq!(
+            options.sampling.effective_maximum_batch_workspace_bytes(),
+            Some(34_359_738_368)
+        );
+        assert_eq!(
+            options.sampling.tile_scheduling_policy,
+            TileSchedulingPolicy::MemoryFirst
+        );
+        assert!(options.io.asynchronous);
+        assert_eq!(
+            options.checkpoint,
+            CheckpointPolicy::DeltaChain { maximum_deltas: 3 }
+        );
+        assert_eq!(options.factor_storage.mode, FactorStorageMode::DiskBacked);
     }
 }

@@ -1,8 +1,8 @@
 //! Streaming reader for the versioned sketch-only HDF5 cache.
 
 use crate::{
-    digest_complex, digest_real, digest_recipe, generate_complex, generate_real, MetadataError,
-    SampleCacheMetadata, ScalarKind,
+    digest_complex, digest_real, digest_recipe, generate_complex, generate_complex_indexed,
+    generate_real, generate_real_indexed, MetadataError, SampleCacheMetadata, ScalarKind,
 };
 use hdf5::{types::VarLenUnicode, File};
 use ndarray::s;
@@ -179,6 +179,95 @@ impl Hdf5SketchCache {
         }
     }
 
+    /// Read arbitrary global DOF columns without loading the complete sketch
+    /// width. The returned arrays preserve the requested column order.
+    pub fn read_columns(
+        &self,
+        first: usize,
+        rows: usize,
+        columns: &[usize],
+    ) -> Result<SketchBlock, CacheError> {
+        let last = first
+            .checked_add(rows)
+            .ok_or_else(|| CacheError::Invalid("sample row range overflow".into()))?;
+        if last > self.committed_rows
+            || columns
+                .iter()
+                .any(|&column| column >= self.metadata.operator_dimension)
+        {
+            return Err(CacheError::Invalid(
+                "requested sample rows or columns exceed the committed cache".into(),
+            ));
+        }
+        let dimension = self.metadata.operator_dimension;
+        match self.metadata.scalar_kind {
+            ScalarKind::Real64 => Ok(SketchBlock::Real {
+                y_test: generate_real_indexed(
+                    &self.metadata.y_test.generator,
+                    first..last,
+                    columns.iter().copied(),
+                    dimension,
+                )
+                .map_err(|error| CacheError::Invalid(error.to_string()))?,
+                y_sketch: self.read_real_columns("y", first, last, columns)?,
+                z_test: self
+                    .metadata
+                    .z_test
+                    .as_ref()
+                    .map(|recipe| {
+                        generate_real_indexed(
+                            &recipe.generator,
+                            first..last,
+                            columns.iter().copied(),
+                            dimension,
+                        )
+                    })
+                    .transpose()
+                    .map_err(|error| CacheError::Invalid(error.to_string()))?,
+                z_sketch: self
+                    .metadata
+                    .z_test
+                    .as_ref()
+                    .map(|_| self.read_real_columns("z", first, last, columns))
+                    .transpose()?,
+                rows,
+                columns: columns.len(),
+            }),
+            ScalarKind::Complex64 => Ok(SketchBlock::Complex {
+                y_test: generate_complex_indexed(
+                    &self.metadata.y_test.generator,
+                    first..last,
+                    columns.iter().copied(),
+                    dimension,
+                )
+                .map_err(|error| CacheError::Invalid(error.to_string()))?,
+                y_sketch: self.read_complex_columns("y", first, last, columns)?,
+                z_test: self
+                    .metadata
+                    .z_test
+                    .as_ref()
+                    .map(|recipe| {
+                        generate_complex_indexed(
+                            &recipe.generator,
+                            first..last,
+                            columns.iter().copied(),
+                            dimension,
+                        )
+                    })
+                    .transpose()
+                    .map_err(|error| CacheError::Invalid(error.to_string()))?,
+                z_sketch: self
+                    .metadata
+                    .z_test
+                    .as_ref()
+                    .map(|_| self.read_complex_columns("z", first, last, columns))
+                    .transpose()?,
+                rows,
+                columns: columns.len(),
+            }),
+        }
+    }
+
     pub fn validate_manifest(&self, index: usize) -> Result<(), CacheError> {
         let first_rows = self.file.dataset("manifests/first_row")?;
         if index >= first_rows.size() {
@@ -262,6 +351,26 @@ impl Hdf5SketchCache {
             .into_raw_vec())
     }
 
+    fn read_real_columns(
+        &self,
+        family: &str,
+        first: usize,
+        last: usize,
+        columns: &[usize],
+    ) -> Result<Vec<f64>, CacheError> {
+        let dataset = self.file.dataset(&format!("sketches/{family}/real"))?;
+        let rows = last - first;
+        let mut result = vec![0.0; rows * columns.len()];
+        for (local_column, &global_column) in columns.iter().enumerate() {
+            let values = dataset
+                .read_slice_2d::<f64, _>(s![first..last, global_column..global_column + 1])?;
+            for row in 0..rows {
+                result[row * columns.len() + local_column] = values[[row, 0]];
+            }
+        }
+        Ok(result)
+    }
+
     fn read_complex(
         &self,
         family: &str,
@@ -278,6 +387,31 @@ impl Hdf5SketchCache {
             return Err(CacheError::Invalid(
                 "real and imaginary sketch shapes differ".into(),
             ));
+        }
+        Ok(real
+            .into_iter()
+            .zip(imag)
+            .map(|(re, im)| Complex64::new(re, im))
+            .collect())
+    }
+
+    fn read_complex_columns(
+        &self,
+        family: &str,
+        first: usize,
+        last: usize,
+        columns: &[usize],
+    ) -> Result<Vec<Complex64>, CacheError> {
+        let real = self.read_real_columns(family, first, last, columns)?;
+        let dataset = self.file.dataset(&format!("sketches/{family}/imag"))?;
+        let rows = last - first;
+        let mut imag = vec![0.0; rows * columns.len()];
+        for (local_column, &global_column) in columns.iter().enumerate() {
+            let values = dataset
+                .read_slice_2d::<f64, _>(s![first..last, global_column..global_column + 1])?;
+            for row in 0..rows {
+                imag[row * columns.len() + local_column] = values[[row, 0]];
+            }
         }
         Ok(real
             .into_iter()

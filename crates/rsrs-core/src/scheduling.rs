@@ -26,7 +26,13 @@ pub enum FixedRankSamplingMode {
 pub enum BatchingStrategy {
     /// Historical greedy coloring on the graph of launched boxes only.
     HistoricalActiveNearFields,
-    /// More conservative coloring requiring complete point near sets to be disjoint.
+    /// Allow cycles to share passive near boxes. Two cycles conflict only when
+    /// either cycle's target box belongs to the other's near field.
+    TargetNearFields,
+    /// Full-support coloring requiring complete point near sets to be disjoint.
+    /// Passive and carried boxes therefore participate in conflicts. This is
+    /// the production default; the launched-only historical policy remains
+    /// available explicitly for reproducibility.
     ConservativeDisjointNearFields,
     /// Deterministic reference/debug mode with one cycle in each batch.
     Serial,
@@ -140,7 +146,7 @@ pub fn build_fixed_rank_plan(
         rank,
         oversampling,
         FixedRankSamplingMode::PerLevel,
-        BatchingStrategy::HistoricalActiveNearFields,
+        BatchingStrategy::ConservativeDisjointNearFields,
     )
 }
 
@@ -255,6 +261,7 @@ pub fn build_fixed_rank_plan_with_budget_options(
             BatchingStrategy::HistoricalActiveNearFields => {
                 color_historical_octree_cycles(weighted_cycles)
             }
+            BatchingStrategy::TargetNearFields => color_target_near_cycles(weighted_cycles),
             BatchingStrategy::ConservativeDisjointNearFields => color_independent_cycles(
                 weighted_cycles
                     .into_iter()
@@ -374,6 +381,7 @@ pub fn build_tolerance_plan_with_options(
             BatchingStrategy::HistoricalActiveNearFields => {
                 color_historical_octree_cycles(weighted_cycles)
             }
+            BatchingStrategy::TargetNearFields => color_target_near_cycles(weighted_cycles),
             BatchingStrategy::ConservativeDisjointNearFields => color_independent_cycles(
                 weighted_cycles
                     .into_iter()
@@ -431,6 +439,43 @@ fn color_historical_octree_cycles(
             }
         }
         group_contents.push(closed_near);
+        batches.push(vec![cycle]);
+    }
+    batches
+}
+
+/// Color the actual algebraic conflict graph.
+///
+/// A cycle may read a passive box that another cycle also reads. Their
+/// elementary factors still commute provided neither target is read by the
+/// other cycle. The historical closed-neighbourhood coloring rejects those
+/// safe distance-two pairs; this coloring retains them.
+fn color_target_near_cycles(
+    cycles: Vec<(usize, usize, Vec<usize>, SampledCyclePlan)>,
+) -> Vec<Vec<SampledCyclePlan>> {
+    let launched = cycles
+        .iter()
+        .map(|(_, id, _, _)| *id)
+        .collect::<HashSet<_>>();
+    let mut batch_supports: Vec<Vec<(usize, HashSet<usize>)>> = Vec::new();
+    let mut batches: Vec<Vec<SampledCyclePlan>> = Vec::new();
+    'cycle: for (_, id, neighbours, cycle) in cycles {
+        let mut closed_near = neighbours
+            .into_iter()
+            .filter(|candidate| launched.contains(candidate))
+            .collect::<HashSet<_>>();
+        closed_near.insert(id);
+        for (supports, batch) in batch_supports.iter_mut().zip(batches.iter_mut()) {
+            let conflicts = supports.iter().any(|(other_id, other_near)| {
+                closed_near.contains(other_id) || other_near.contains(&id)
+            });
+            if !conflicts {
+                supports.push((id, closed_near));
+                batch.push(cycle);
+                continue 'cycle;
+            }
+        }
+        batch_supports.push(vec![(id, closed_near)]);
         batches.push(vec![cycle]);
     }
     batches
@@ -504,6 +549,44 @@ mod tests {
         assert_eq!(plan.required_sample_rows, 15);
         assert_eq!(plan.levels[0].batches.len(), 3);
         assert_eq!(plan.flatten()[0].len(), 3);
+
+        let level = HierarchyLevel {
+            level: 2,
+            boxes: vec![
+                HierarchyBox {
+                    id: 0,
+                    indices: vec![0, 1, 2],
+                    near_box_ids: vec![1],
+                    parent_id: None,
+                    launch: true,
+                },
+                HierarchyBox {
+                    id: 1,
+                    indices: vec![3, 4, 5],
+                    near_box_ids: vec![0, 2],
+                    parent_id: None,
+                    launch: true,
+                },
+                HierarchyBox {
+                    id: 2,
+                    indices: vec![6, 7, 8],
+                    near_box_ids: vec![1],
+                    parent_id: None,
+                    launch: true,
+                },
+            ],
+        };
+        let relaxed = build_fixed_rank_plan_with_options(
+            9,
+            &[level],
+            1,
+            2,
+            FixedRankSamplingMode::PerLevel,
+            BatchingStrategy::TargetNearFields,
+        );
+        assert_eq!(relaxed.required_sample_rows, 15);
+        assert_eq!(relaxed.levels[0].batches.len(), 2);
+        assert_eq!(relaxed.levels[0].batches[0].cycles.len(), 2);
     }
 
     #[test]
@@ -567,5 +650,55 @@ mod tests {
             .flat_map(|level| &level.batches)
             .flat_map(|batch| &batch.cycles)
             .all(|cycle| cycle.sample_rows.is_none()));
+    }
+
+    #[test]
+    fn full_support_batching_keeps_shared_passive_boxes_separate() {
+        let level = HierarchyLevel {
+            level: 3,
+            boxes: vec![
+                HierarchyBox {
+                    id: 0,
+                    indices: vec![0, 1, 2],
+                    near_box_ids: vec![2],
+                    parent_id: None,
+                    launch: true,
+                },
+                HierarchyBox {
+                    id: 1,
+                    indices: vec![3, 4, 5],
+                    near_box_ids: vec![2],
+                    parent_id: None,
+                    launch: true,
+                },
+                HierarchyBox {
+                    id: 2,
+                    indices: vec![6, 7],
+                    near_box_ids: vec![0, 1],
+                    parent_id: None,
+                    launch: false,
+                },
+            ],
+        };
+
+        let full_support = build_fixed_rank_plan_with_options(
+            8,
+            std::slice::from_ref(&level),
+            1,
+            2,
+            FixedRankSamplingMode::PerLevel,
+            BatchingStrategy::ConservativeDisjointNearFields,
+        );
+        assert_eq!(full_support.levels[0].batches.len(), 2);
+
+        let historical = build_fixed_rank_plan_with_options(
+            8,
+            &[level],
+            1,
+            2,
+            FixedRankSamplingMode::PerLevel,
+            BatchingStrategy::HistoricalActiveNearFields,
+        );
+        assert_eq!(historical.levels[0].batches.len(), 1);
     }
 }

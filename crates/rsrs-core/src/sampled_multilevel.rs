@@ -1,13 +1,24 @@
 //! Serial multilevel RSRS driven by a mutable sample state.
 
 use crate::{
-    configuration::{MatrixSymmetry, ParentRankPolicy, PivotMethod, RankSelection},
+    configuration::{
+        MatrixSymmetry, ParentRankPolicy, PivotMethod, RankSelection, TileSchedulingPolicy,
+    },
     diagonal_block::{IndexedDiagonalBlock, SquareBlock},
-    elementary_factor::{commit_left_update, commit_right_update, FactorMode},
+    elementary_factor::{commit_left_update, commit_right_update, FactorMode, IndexedRightUpdate},
     interpolative_decomposition::IdMethod,
-    regularized_least_squares::{Regularization, RegularizedLeastSquaresMethod},
-    reporting::{BatchReport, CycleReport, FactorMemoryReport, FactorizationReport, LevelReport},
-    sampled_cycle::{SampledCycleError, SampledSkeletonizationCycle},
+    regularized_least_squares::{
+        Regularization, RegularizedLeastSquaresMethod, RegularizedLeastSquaresWorkspace,
+    },
+    reporting::{
+        current_process_resident_bytes, process_memory_snapshot, BatchReport, CycleReport,
+        FactorMemoryReport, FactorizationReport, LevelReport,
+    },
+    sample_workspace::{
+        InMemorySampleWorkspace, MutableSampleWorkspace, SampleFamily, WorkspaceMemoryContext,
+        WorkspaceMemoryState,
+    },
+    sampled_cycle::{PreparedSampledCycle, SampledCycleError, SampledSkeletonizationCycle},
     sampled_id::{
         extract_sampled_near_blocks, extract_sampled_near_blocks_with_symmetry, SampleBlock,
         SampleError, SampleProvider, ZMode,
@@ -15,20 +26,80 @@ use crate::{
     sampled_options::{
         ExtractionOptions, NullificationMethod, PivotOptions, SampledFactorizationOptions,
     },
-    scheduling::FactorizationPlan,
+    scheduling::{FactorizationPlan, PlannedLevel},
 };
 use num::Zero;
 use rlst::{
     dense::{array::DynArray, linalg::lapack::interpolative_decomposition::MatrixId},
-    Gemm, Lapack,
+    Gemm, HermitianRankK, Lapack,
 };
-use std::collections::HashMap;
-use std::time::Instant;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Arc, Mutex},
+    time::Instant,
+};
 
 // RLST/LAPACK kernels used by the historical implementation require a larger
 // worker stack for the largest local extraction problems. Keep the same stack
 // budget in the joint path rather than relying on Rayon's small default.
 const RSRS_THREAD_STACK_BYTES: usize = 128 * 1024 * 1024;
+
+fn with_worker_workspace<Item, ResultValue>(
+    reuse: bool,
+    worker_workspaces: &[Mutex<RegularizedLeastSquaresWorkspace<Item>>],
+    operation: impl FnOnce(
+        &mut RegularizedLeastSquaresWorkspace<Item>,
+    ) -> Result<ResultValue, SampledCycleError>,
+) -> Result<ResultValue, SampledCycleError>
+where
+    Item: MatrixId + Gemm,
+{
+    if reuse {
+        let worker_index = rayon::current_thread_index().unwrap_or(0);
+        let mut workspace = worker_workspaces[worker_index].lock().map_err(|_| {
+            SampledCycleError::InvalidPlan("worker workspace lock is poisoned".into())
+        })?;
+        operation(&mut workspace)
+    } else {
+        operation(&mut RegularizedLeastSquaresWorkspace::default())
+    }
+}
+
+fn estimate_level_batch_bytes<Item: rlst::RlstScalar>(
+    level: Option<&PlannedLevel>,
+    active: &[bool],
+    sample_rows: usize,
+    has_z: bool,
+) -> u64 {
+    let families = if has_z { 4_u64 } else { 2_u64 };
+    level
+        .map(|level| {
+            level
+                .batches
+                .iter()
+                .map(|batch| {
+                    let mut columns = HashSet::new();
+                    for cycle in &batch.cycles {
+                        columns.extend(
+                            cycle
+                                .target_indices
+                                .iter()
+                                .chain(&cycle.near_indices)
+                                .copied()
+                                .filter(|&index| active[index]),
+                        );
+                    }
+                    (sample_rows as u64)
+                        .saturating_mul(columns.len() as u64)
+                        .saturating_mul(std::mem::size_of::<Item>() as u64)
+                        .saturating_mul(families)
+                        .saturating_mul(2)
+                })
+                .max()
+                .unwrap_or(0)
+        })
+        .unwrap_or(0)
+}
 
 fn configured_rank<Item: MatrixId>(
     selection: RankSelection,
@@ -37,6 +108,9 @@ fn configured_rank<Item: MatrixId>(
     match selection {
         RankSelection::Fixed { rank } => IdRankSelection::Fixed(rank),
         RankSelection::Tolerance { tolerance } => IdRankSelection::Tolerance(Item::real(tolerance)),
+        RankSelection::FrobeniusTolerance { tolerance } => {
+            IdRankSelection::FrobeniusTolerance(Item::real(tolerance))
+        }
         RankSelection::ToleranceWithMinimumRank {
             tolerance,
             minimum_rank,
@@ -105,6 +179,185 @@ enum CycleFactor {
     Upper,
 }
 
+#[cfg(test)]
+fn parallel_commit_right_updates<Item, Cycle, Update>(
+    pool: &rayon::ThreadPool,
+    cycles: &[&Cycle],
+    target: &mut DynArray<Item, 2>,
+    update: Update,
+) -> Result<(), SampledCycleError>
+where
+    Item: MatrixId + Lapack + Send + Sync,
+    Item::Real: Send + Sync,
+    Cycle: Sync,
+    Update: Fn(&Cycle, &DynArray<Item, 2>) -> Result<IndexedRightUpdate<Item>, SampledCycleError>
+        + Send
+        + Sync,
+{
+    use rayon::prelude::*;
+
+    // Every worker must observe the same pre-update matrix. The returned
+    // panels contain only the destination columns changed by one cycle.
+    let input: &DynArray<Item, 2> = target;
+    let updates = pool.install(|| {
+        cycles
+            .par_iter()
+            .map(|cycle| update(cycle, input))
+            .collect::<Result<Vec<_>, _>>()
+    })?;
+
+    // Every panel was computed from the same immutable input. Scatter them in
+    // cycle order so even additive destination overlap is race-free and
+    // deterministic. Valid joint schedules exclude read-after-write
+    // dependencies; they need not exclude two independent additions to the
+    // same destination column.
+    for panel in updates {
+        commit_right_update(target, panel);
+    }
+    Ok(())
+}
+
+fn parallel_workspace_right_updates<Item, Workspace, Cycle, Sources, Update>(
+    pool: &rayon::ThreadPool,
+    workspace: &mut Workspace,
+    family: SampleFamily,
+    rows: usize,
+    cycles: &[&Cycle],
+    sources: Sources,
+    update: Update,
+) -> Result<(), SampledCycleError>
+where
+    Item: MatrixId + Lapack + Send + Sync,
+    Item::Real: Send + Sync,
+    Workspace: MutableSampleWorkspace<Item>,
+    Cycle: Sync,
+    Sources: for<'a> Fn(&'a Cycle) -> &'a [usize] + Send + Sync,
+    Update: Fn(&Cycle, &DynArray<Item, 2>) -> Result<IndexedRightUpdate<Item>, SampledCycleError>
+        + Send
+        + Sync,
+{
+    use rayon::prelude::*;
+
+    if cycles.is_empty() {
+        return Ok(());
+    }
+    let mut required = cycles
+        .iter()
+        .flat_map(|cycle| sources(cycle).iter().copied())
+        .collect::<Vec<_>>();
+    required.sort_unstable();
+    required.dedup();
+    let input = workspace.read_family_columns(family, rows, &required)?;
+    let positions = required
+        .iter()
+        .enumerate()
+        .map(|(local, &global)| (global, local))
+        .collect::<HashMap<_, _>>();
+    let updates = pool.install(|| {
+        cycles
+            .par_iter()
+            .map(|cycle| {
+                let source = sources(cycle);
+                let mut gathered = DynArray::<Item, 2>::from_shape([rows, source.len()]);
+                for row in 0..rows {
+                    for (local, global) in source.iter().enumerate() {
+                        gathered[[row, local]] = input[[row, positions[global]]];
+                    }
+                }
+                update(cycle, &gathered)
+            })
+            .collect::<Result<Vec<_>, _>>()
+    })?;
+    for update in updates {
+        workspace.add_family_columns(family, rows, &update.indices, &update.values)?;
+    }
+    Ok(())
+}
+
+fn parallel_update_prepared_id_workspace<Item, Workspace>(
+    pool: &rayon::ThreadPool,
+    cycles: &[&PreparedSampledCycle<Item>],
+    workspace: &mut Workspace,
+    rows: usize,
+) -> Result<(), SampledCycleError>
+where
+    Item: MatrixId + Lapack + Send + Sync,
+    Item::Real: Send + Sync,
+    Workspace: MutableSampleWorkspace<Item>,
+{
+    let has_z = workspace.has_z();
+    let mut apply = |family, mode, inverse| {
+        parallel_workspace_right_updates(
+            pool,
+            workspace,
+            family,
+            rows,
+            cycles,
+            move |cycle| cycle.id_right_source_indices(mode),
+            move |cycle, input| Ok(cycle.id_right_update_gathered(input, mode, inverse)),
+        )
+    };
+    apply(SampleFamily::YTest, FactorMode::NoTrans, false)?;
+    apply(SampleFamily::YSketch, FactorMode::Transpose, true)?;
+    if has_z {
+        apply(SampleFamily::ZTest, FactorMode::NoTrans, false)?;
+        apply(SampleFamily::ZSketch, FactorMode::Transpose, true)?;
+    }
+    Ok(())
+}
+
+fn parallel_update_completed_lu_workspace<Item, Workspace>(
+    pool: &rayon::ThreadPool,
+    cycles: &[&SampledSkeletonizationCycle<Item>],
+    workspace: &mut Workspace,
+    rows: usize,
+) -> Result<(), SampledCycleError>
+where
+    Item: MatrixId + Lapack + Gemm + HermitianRankK + Send + Sync,
+    Item::Real: Into<Item> + Send + Sync,
+    Workspace: MutableSampleWorkspace<Item>,
+{
+    parallel_workspace_right_updates(
+        pool,
+        workspace,
+        SampleFamily::YTest,
+        rows,
+        cycles,
+        |cycle| cycle.upper_right_source_indices(FactorMode::Transpose),
+        |cycle, input| cycle.upper_right_update_gathered(input, FactorMode::Transpose, false),
+    )?;
+    parallel_workspace_right_updates(
+        pool,
+        workspace,
+        SampleFamily::YSketch,
+        rows,
+        cycles,
+        |cycle| cycle.lower_right_source_indices(FactorMode::Transpose),
+        |cycle, input| cycle.lower_right_update_gathered(input, FactorMode::Transpose, true),
+    )?;
+    if workspace.has_z() {
+        parallel_workspace_right_updates(
+            pool,
+            workspace,
+            SampleFamily::ZTest,
+            rows,
+            cycles,
+            |cycle| cycle.lower_right_source_indices(FactorMode::NoTrans),
+            |cycle, input| cycle.lower_right_update_gathered(input, FactorMode::NoTrans, false),
+        )?;
+        parallel_workspace_right_updates(
+            pool,
+            workspace,
+            SampleFamily::ZSketch,
+            rows,
+            cycles,
+            |cycle| cycle.upper_right_source_indices(FactorMode::NoTrans),
+            |cycle, input| cycle.upper_right_update_gathered(input, FactorMode::NoTrans, true),
+        )?;
+    }
+    Ok(())
+}
+
 fn sample_block_bytes<Item: MatrixId + Lapack>(samples: &SampleBlock<Item>) -> u64 {
     let matrix_bytes = |matrix: &DynArray<Item, 2>| {
         (matrix.shape()[0] * matrix.shape()[1] * std::mem::size_of::<Item>()) as u64
@@ -115,7 +368,7 @@ fn sample_block_bytes<Item: MatrixId + Lapack>(samples: &SampleBlock<Item>) -> u
         + samples.z_sketch.as_ref().map_or(0, matrix_bytes)
 }
 
-fn factor_memory<Item: MatrixId + Lapack + Gemm>(
+fn factor_memory<Item: MatrixId + Lapack + Gemm + HermitianRankK>(
     cycles: &[ExecutedSampledCycle<Item>],
     diagonal: &[IndexedDiagonalBlock<Item>],
 ) -> FactorMemoryReport
@@ -141,7 +394,7 @@ where
     }
 }
 
-impl<Item: MatrixId + Lapack + Gemm> SampledMultilevelFactorization<Item>
+impl<Item: MatrixId + Lapack + Gemm + HermitianRankK> SampledMultilevelFactorization<Item>
 where
     Item::Real: Into<Item>,
 {
@@ -184,6 +437,7 @@ where
         least_squares: RegularizedLeastSquaresMethod,
     ) -> Result<(Self, FactorizationReport), SampledCycleError> {
         let total_start = Instant::now();
+        let memory_before_loading = process_memory_snapshot();
         if provider.available_rows() < sample_rows {
             return Err(SampleError::InsufficientRows {
                 requested: sample_rows,
@@ -213,6 +467,7 @@ where
             }
         }
         let loading_seconds = loading_start.elapsed().as_secs_f64();
+        let memory_after_loading = process_memory_snapshot();
         let dimension = provider.dimension();
         let mut active = vec![true; dimension];
         let mut cycles = Vec::new();
@@ -285,6 +540,7 @@ where
                 .map(|report| report.skeleton_size)
                 .collect::<Vec<_>>();
             let memory = factor_memory(&cycles, &diagonal);
+            let process_memory = process_memory_snapshot();
             level_reports.push(LevelReport {
                 level,
                 boxes: cycles.len() - cycles_before,
@@ -304,6 +560,10 @@ where
                 retained_id_bytes: memory.id_bytes,
                 retained_elimination_bytes: memory.elimination_bytes,
                 retained_diagonal_bytes: memory.diagonal_bytes,
+                resident_memory_bytes: process_memory.resident_bytes,
+                peak_resident_memory_bytes: process_memory.peak_resident_bytes,
+                sample_cache_budget_bytes: 0,
+                estimated_next_batch_temporary_bytes: 0,
             });
         }
         let active_indices = active
@@ -354,6 +614,7 @@ where
             diagonal,
             apply_pool,
         };
+        let memory_after_factorization = process_memory_snapshot();
         let report = FactorizationReport {
             dimension,
             available_sample_rows: provider.available_rows(),
@@ -362,8 +623,16 @@ where
             required_sample_rows,
             loading_seconds,
             factorization_seconds: total_start.elapsed().as_secs_f64(),
+            resident_memory_before_loading_bytes: memory_before_loading.resident_bytes,
+            resident_memory_after_loading_bytes: memory_after_loading.resident_bytes,
+            resident_memory_after_factorization_bytes: memory_after_factorization.resident_bytes,
+            peak_resident_memory_bytes: memory_after_factorization.peak_resident_bytes,
             final_active_dofs: factorization.active_indices.len(),
             sample_buffer_bytes,
+            adaptive_memory_target_bytes: 0,
+            minimum_sample_cache_budget_bytes: 0,
+            maximum_sample_cache_budget_bytes: 0,
+            peak_estimated_batch_temporary_bytes: 0,
             factor_memory,
             cycles: cycle_reports,
             batches: batch_reports,
@@ -440,6 +709,11 @@ where
                     method: PivotMethod::Lu,
                     shift: Item::Real::zero(),
                 },
+                snapshot_tile_columns: None,
+                maximum_batch_workspace_bytes: None,
+                tile_scheduling_policy: TileSchedulingPolicy::ParallelismFirst,
+                reuse_worker_workspaces: true,
+                rayon_threads_by_level: None,
             },
             rayon_threads,
             symmetry,
@@ -460,8 +734,6 @@ where
         Item: Send + Sync,
         Item::Real: Send + Sync,
     {
-        use rayon::prelude::*;
-
         if provider.dimension() != plan.dimension {
             return Err(SampledCycleError::InvalidPlan(format!(
                 "factorization plan dimension {} differs from provider dimension {}",
@@ -476,14 +748,7 @@ where
             }
             .into());
         }
-        if sample_rows < plan.required_sample_rows {
-            return Err(SampleError::InsufficientRows {
-                requested: plan.required_sample_rows,
-                available: sample_rows,
-            }
-            .into());
-        }
-        let total_start = Instant::now();
+        let memory_before_loading = process_memory_snapshot();
         let loading_start = Instant::now();
         let mut samples = provider
             .read_block(0, sample_rows)
@@ -498,7 +763,71 @@ where
             }
         }
         let loading_seconds = loading_start.elapsed().as_secs_f64();
-        let dimension = provider.dimension();
+        let memory_after_loading = process_memory_snapshot();
+        let mut workspace = InMemorySampleWorkspace::new(samples)?;
+        let (factorization, mut report) =
+            Self::factorize_planned_workspace_with_report_and_options(
+                &mut workspace,
+                sample_rows,
+                plan,
+                id_method,
+                                    options.clone(),
+                rayon_threads,
+                symmetry,
+            )?;
+        report.available_sample_rows = provider.available_rows();
+        report.loading_seconds = loading_seconds;
+        report.resident_memory_before_loading_bytes = memory_before_loading.resident_bytes;
+        report.resident_memory_after_loading_bytes = memory_after_loading.resident_bytes;
+        Ok((factorization, report))
+    }
+
+    /// Factorize directly against a mutable sample workspace. Disk-backed
+    /// implementations keep the immutable raw cache separate, scatter joint
+    /// batch deltas through a bounded LRU, and publish one compact checkpoint
+    /// after every completed level.
+    #[allow(clippy::too_many_arguments)]
+    pub fn factorize_planned_workspace_with_report_and_options<Workspace>(
+        workspace: &mut Workspace,
+        sample_rows: usize,
+        plan: &FactorizationPlan,
+        id_method: IdMethod<Item::Real>,
+        options: SampledFactorizationOptions<Item>,
+        rayon_threads: usize,
+        symmetry: MatrixSymmetry,
+    ) -> Result<(Self, FactorizationReport), SampledCycleError>
+    where
+        Item: Send + Sync,
+        Item::Real: Send + Sync,
+        Workspace: MutableSampleWorkspace<Item>,
+    {
+        use rayon::prelude::*;
+
+        if workspace.dimension() != plan.dimension {
+            return Err(SampledCycleError::InvalidPlan(format!(
+                "factorization plan dimension {} differs from workspace dimension {}",
+                plan.dimension,
+                workspace.dimension()
+            )));
+        }
+        if workspace.rows() < sample_rows {
+            return Err(SampleError::InsufficientRows {
+                requested: sample_rows,
+                available: workspace.rows(),
+            }
+            .into());
+        }
+        if sample_rows < plan.required_sample_rows {
+            return Err(SampleError::InsufficientRows {
+                requested: plan.required_sample_rows,
+                available: sample_rows,
+            }
+            .into());
+        }
+        let total_start = Instant::now();
+        let memory_before_loading = process_memory_snapshot();
+        let memory_after_loading = process_memory_snapshot();
+        let dimension = workspace.dimension();
         let mut active = vec![true; dimension];
         let mut cycles = Vec::new();
         let mut diagonal = Vec::new();
@@ -506,13 +835,40 @@ where
         let mut batch_reports = Vec::new();
         let mut level_reports = Vec::new();
         let mut inherited_ranks = HashMap::<usize, Vec<usize>>::new();
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(rayon_threads.max(1))
-            .stack_size(RSRS_THREAD_STACK_BYTES)
-            .build()
-            .map_err(|error| SampledCycleError::InvalidPlan(error.to_string()))?;
+        let mut memory_states = Vec::<WorkspaceMemoryState>::new();
+        let initial_estimate = estimate_level_batch_bytes::<Item>(
+            plan.levels.first(),
+            &active,
+            sample_rows,
+            workspace.has_z(),
+        );
+        if let Some(state) = workspace.rebalance_memory(WorkspaceMemoryContext {
+            process_resident_bytes: current_process_resident_bytes(),
+            retained_factor_bytes: 0,
+            estimated_next_batch_bytes: initial_estimate,
+        })? {
+            memory_states.push(state);
+        }
 
-        for planned_level in &plan.levels {
+        for (level_position, planned_level) in plan.levels.iter().enumerate() {
+            let level_rayon_threads = options
+                .rayon_threads_by_level
+                .as_ref()
+                .and_then(|schedule| schedule.get(level_position).copied())
+                .unwrap_or(rayon_threads)
+                .max(1);
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(level_rayon_threads)
+                .stack_size(RSRS_THREAD_STACK_BYTES)
+                .build()
+                .map_err(|error| SampledCycleError::InvalidPlan(error.to_string()))?;
+            // Keep one reusable numerical workspace per worker for this level.
+            // Rebuilding the pool at the level barrier makes the schedule
+            // explicit while preserving the fixed-pool path when no schedule
+            // is supplied.
+            let worker_workspaces = (0..pool.current_num_threads())
+                .map(|_| Mutex::new(RegularizedLeastSquaresWorkspace::<Item>::default()))
+                .collect::<Vec<_>>();
             let level_start = Instant::now();
             let active_before = active.iter().filter(|&&value| value).count();
             let cycles_before = cycles.len();
@@ -562,32 +918,117 @@ where
                     .map(|(_, _, _, local_sample_rows, _)| *local_sample_rows)
                     .max()
                     .unwrap_or(0);
-                let state = WorkingSampleProvider { block: &samples };
+                let task_columns = tasks
+                    .iter()
+                    .map(|(_, near, _, _, _)| near.clone())
+                    .collect::<Vec<_>>();
+                let task_sample_rows = tasks
+                    .iter()
+                    .map(|(_, _, _, local_sample_rows, _)| *local_sample_rows)
+                    .collect::<Vec<_>>();
+                let task_storage_blocks = task_columns
+                    .iter()
+                    .map(|columns| workspace.storage_blocks_for_columns(columns))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let snapshot_column_limit = effective_snapshot_column_limit::<Item>(
+                    &options,
+                    max_sample_rows,
+                    workspace.has_z(),
+                );
+                let task_tiles = partition_snapshot_tiles(
+                    &task_columns,
+                    &task_storage_blocks,
+                    snapshot_column_limit,
+                );
+                let task_tile_waves = partition_tile_waves::<Item>(
+                    &task_columns,
+                    &task_sample_rows,
+                    &task_tiles,
+                    workspace.has_z(),
+                    options.maximum_batch_workspace_bytes,
+                    options.tile_scheduling_policy,
+                );
+                let id_snapshot_tiles = task_tiles.len();
+                let id_snapshot_waves = task_tile_waves.len();
+                let mut maximum_concurrent_snapshot_tiles =
+                    task_tile_waves.iter().map(Vec::len).max().unwrap_or(0);
+                let mut maximum_concurrent_snapshot_bytes = task_tile_waves
+                    .iter()
+                    .map(|wave| {
+                        wave.iter()
+                            .map(|&tile_index| {
+                                tile_snapshot_bytes::<Item>(
+                                    &task_columns,
+                                    &task_sample_rows,
+                                    &task_tiles[tile_index],
+                                    workspace.has_z(),
+                                )
+                            })
+                            .sum::<usize>() as u64
+                    })
+                    .max()
+                    .unwrap_or(0);
+                let mut maximum_snapshot_columns = task_tiles
+                    .iter()
+                    .map(|tile| tile_snapshot_columns(&task_columns, tile).len())
+                    .max()
+                    .unwrap_or(0);
                 let id_started = Instant::now();
-                let prepared = pool.install(|| {
-                    tasks
-                        .par_iter()
-                        .map(
-                            |(target, near, rank_selection, local_sample_rows, parent_id)| {
+                let mut prepared = Vec::new();
+                for wave in &task_tile_waves {
+                    let mut wave_jobs = Vec::new();
+                    for &tile_index in wave {
+                        let tile = &task_tiles[tile_index];
+                        let snapshot_columns = tile_snapshot_columns(&task_columns, tile);
+                        let tile_sample_rows = tile
+                            .iter()
+                            .map(|&task_index| tasks[task_index].3)
+                            .max()
+                            .unwrap_or(0);
+                        let state =
+                            Arc::new(workspace.snapshot(tile_sample_rows, &snapshot_columns)?);
+                        wave_jobs.extend(
+                            tile.iter()
+                                .map(|&task_index| (task_index, Arc::clone(&state))),
+                        );
+                    }
+                    let mut wave_prepared = pool.install(|| {
+                        wave_jobs
+                            .into_par_iter()
+                            .map(|(task_index, state)| {
+                                let (
+                                    target,
+                                    near,
+                                    rank_selection,
+                                    local_sample_rows,
+                                    parent_id,
+                                ) = &tasks[task_index];
                                 let started = Instant::now();
-                                let prepared =
-                                    match SampledSkeletonizationCycle::prepare_ranked_with_options(
-                                        &state,
-                                        *local_sample_rows,
-                                        target,
-                                        near,
-                                        *rank_selection,
-                                        id_method,
-                                        options,
-                                        symmetry,
-                                    ) {
+                                let prepared = match with_worker_workspace(
+                                    options.reuse_worker_workspaces,
+                                    &worker_workspaces,
+                                    |workspace| {
+                                        SampledSkeletonizationCycle::prepare_ranked_with_options_and_workspace(
+                                            state.as_ref(),
+                                            *local_sample_rows,
+                                            target,
+                                            near,
+                                            *rank_selection,
+                                            id_method,
+                                            options.clone(),
+                                            symmetry,
+                                            workspace,
+                                        )
+                                    },
+                                ) {
                                         Ok(prepared) => prepared,
                                         Err(SampledCycleError::NotCompressible { .. }) => {
                                             return Ok(None);
                                         }
                                         Err(error) => return Err(error),
-                                    };
+                                };
                                 Ok::<_, SampledCycleError>(Some((
+                                    task_index,
                                     prepared,
                                     near.clone(),
                                     *local_sample_rows,
@@ -596,54 +1037,164 @@ where
                                     started.elapsed().as_secs_f64(),
                                     *parent_id,
                                 )))
-                            },
-                        )
-                        .collect::<Result<Vec<_>, _>>()
-                })?;
-                let prepared = prepared.into_iter().flatten().collect::<Vec<_>>();
+                            })
+                            .collect::<Result<Vec<_>, _>>()
+                    })?;
+                    prepared.extend(wave_prepared.drain(..).flatten());
+                }
+                prepared.sort_unstable_by_key(|(task_index, ..)| *task_index);
                 let id_seconds = id_started.elapsed().as_secs_f64();
+                let memory_after_id = process_memory_snapshot();
                 // Historical joint factorization commits the whole ID batch
                 // before it extracts any near block for the LU stage.
                 let id_update_started = Instant::now();
-                for (prepared_cycle, _, _, _, _, _, _) in &prepared {
-                    prepared_cycle.update_samples_id(&mut samples)?;
-                }
+                let prepared_cycles = prepared
+                    .iter()
+                    .map(|(_, cycle, _, _, _, _, _, _)| cycle)
+                    .collect::<Vec<_>>();
+                parallel_update_prepared_id_workspace(
+                    &pool,
+                    &prepared_cycles,
+                    workspace,
+                    sample_rows,
+                )?;
                 let id_update_seconds = id_update_started.elapsed().as_secs_f64();
-                let state = WorkingSampleProvider { block: &samples };
+                let memory_after_id_update = process_memory_snapshot();
                 let near_extraction_started = Instant::now();
-                let computed = pool.install(|| {
-                    prepared
-                        .into_par_iter()
-                        .map(
-                            |(
-                                prepared_cycle,
-                                near,
-                                local_sample_rows,
-                                target_size,
-                                near_size,
-                                id_seconds,
-                                parent_id,
-                            )| {
-                                let started = Instant::now();
-                                let cycle = SampledSkeletonizationCycle::finish_after_id(
-                                    &state,
-                                    local_sample_rows,
-                                    prepared_cycle,
-                                    &near,
-                                    options,
-                                )?;
-                                Ok::<_, SampledCycleError>((
-                                    cycle,
-                                    target_size,
-                                    near_size,
-                                    id_seconds + started.elapsed().as_secs_f64(),
-                                    parent_id,
-                                ))
-                            },
-                        )
-                        .collect::<Result<Vec<_>, _>>()
-                })?;
+                let prepared_columns = prepared
+                    .iter()
+                    .map(|(_, _, near, _, _, _, _, _)| near.clone())
+                    .collect::<Vec<_>>();
+                let prepared_sample_rows = prepared
+                    .iter()
+                    .map(|(_, _, _, local_sample_rows, _, _, _, _)| *local_sample_rows)
+                    .collect::<Vec<_>>();
+                let prepared_storage_blocks = prepared_columns
+                    .iter()
+                    .map(|columns| workspace.storage_blocks_for_columns(columns))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let prepared_tiles = partition_snapshot_tiles(
+                    &prepared_columns,
+                    &prepared_storage_blocks,
+                    snapshot_column_limit,
+                );
+                let prepared_tile_waves = partition_tile_waves::<Item>(
+                    &prepared_columns,
+                    &prepared_sample_rows,
+                    &prepared_tiles,
+                    workspace.has_z(),
+                    options.maximum_batch_workspace_bytes,
+                    options.tile_scheduling_policy,
+                );
+                let near_snapshot_tiles = prepared_tiles.len();
+                let near_snapshot_waves = prepared_tile_waves.len();
+                maximum_concurrent_snapshot_tiles = maximum_concurrent_snapshot_tiles
+                    .max(prepared_tile_waves.iter().map(Vec::len).max().unwrap_or(0));
+                maximum_concurrent_snapshot_bytes = maximum_concurrent_snapshot_bytes.max(
+                    prepared_tile_waves
+                        .iter()
+                        .map(|wave| {
+                            wave.iter()
+                                .map(|&tile_index| {
+                                    tile_snapshot_bytes::<Item>(
+                                        &prepared_columns,
+                                        &prepared_sample_rows,
+                                        &prepared_tiles[tile_index],
+                                        workspace.has_z(),
+                                    )
+                                })
+                                .sum::<usize>() as u64
+                        })
+                        .max()
+                        .unwrap_or(0),
+                );
+                maximum_snapshot_columns = maximum_snapshot_columns.max(
+                    prepared_tiles
+                        .iter()
+                        .map(|tile| tile_snapshot_columns(&prepared_columns, tile).len())
+                        .max()
+                        .unwrap_or(0),
+                );
+                let mut computed = Vec::with_capacity(prepared.len());
+                let mut prepared_slots = prepared.into_iter().map(Some).collect::<Vec<_>>();
+                for wave in &prepared_tile_waves {
+                    let mut wave_jobs = Vec::new();
+                    for &tile_index in wave {
+                        let tile = &prepared_tiles[tile_index];
+                        let snapshot_columns = tile_snapshot_columns(&prepared_columns, tile);
+                        let tile_sample_rows = tile
+                            .iter()
+                            .map(|&prepared_index| {
+                                prepared_slots[prepared_index]
+                                    .as_ref()
+                                    .expect("a prepared cycle belongs to exactly one tile")
+                                    .3
+                            })
+                            .max()
+                            .unwrap_or(0);
+                        let state =
+                            Arc::new(workspace.snapshot(tile_sample_rows, &snapshot_columns)?);
+                        wave_jobs.extend(tile.iter().map(|&prepared_index| {
+                            (
+                                prepared_slots[prepared_index]
+                                    .take()
+                                    .expect("a prepared cycle belongs to exactly one tile"),
+                                Arc::clone(&state),
+                            )
+                        }));
+                    }
+                    let mut wave_computed = pool.install(|| {
+                        wave_jobs
+                            .into_par_iter()
+                            .map(
+                                |((
+                                     task_index,
+                                     prepared_cycle,
+                                     near,
+                                     local_sample_rows,
+                                     target_size,
+                                     near_size,
+                                     id_seconds,
+                                     parent_id,
+                                 ), state)| {
+                                    let started = Instant::now();
+                                    let cycle = with_worker_workspace(
+                                        options.reuse_worker_workspaces,
+                                        &worker_workspaces,
+                                        |workspace| {
+                                            SampledSkeletonizationCycle::finish_after_id_with_workspace(
+                                                state.as_ref(),
+                                                local_sample_rows,
+                                                prepared_cycle,
+                                                &near,
+                                                options.clone(),
+                                                workspace,
+                                            )
+                                        },
+                                    )?;
+                                    Ok::<_, SampledCycleError>((
+                                        task_index,
+                                        cycle,
+                                        target_size,
+                                        near_size,
+                                        id_seconds + started.elapsed().as_secs_f64(),
+                                        parent_id,
+                                    ))
+                                },
+                            )
+                            .collect::<Result<Vec<_>, _>>()
+                    })?;
+                    computed.append(&mut wave_computed);
+                }
+                computed.sort_unstable_by_key(|(task_index, ..)| *task_index);
+                let computed = computed
+                    .into_iter()
+                    .map(|(_, cycle, target_size, near_size, seconds, parent_id)| {
+                        (cycle, target_size, near_size, seconds, parent_id)
+                    })
+                    .collect::<Vec<_>>();
                 let near_extraction_seconds = near_extraction_started.elapsed().as_secs_f64();
+                let memory_after_near_extraction = process_memory_snapshot();
                 // Keep the batch intact through the LU stage, matching the
                 // historical joint cycle. Every LU factor below observes the
                 // same post-ID sample state; no LU update or active-set change
@@ -684,10 +1235,18 @@ where
                 // Applying the independent indexed factors in deterministic
                 // order is algebraically the same batch application.
                 let lu_update_started = Instant::now();
-                for (cycle, _, _) in &completed_batch {
-                    cycle.update_samples_lu(&mut samples)?;
-                }
+                let completed_cycles = completed_batch
+                    .iter()
+                    .map(|(cycle, _, _)| cycle)
+                    .collect::<Vec<_>>();
+                parallel_update_completed_lu_workspace(
+                    &pool,
+                    &completed_cycles,
+                    workspace,
+                    sample_rows,
+                )?;
                 let lu_update_seconds = lu_update_started.elapsed().as_secs_f64();
+                let memory_after_lu_update = process_memory_snapshot();
                 let completed_cycles = completed_batch.len();
                 for (_, redundant, _) in &completed_batch {
                     for &index in redundant {
@@ -709,6 +1268,8 @@ where
                         cycle,
                     });
                 }
+                let retained_memory = factor_memory(&cycles, &diagonal);
+                let process_memory = process_memory_snapshot();
                 batch_reports.push(BatchReport {
                     level: planned_level.level,
                     batch: batch_index,
@@ -717,14 +1278,42 @@ where
                     active_dofs_after: active_batch_after,
                     eliminated_dofs: active_batch_before - active_batch_after,
                     max_sample_rows,
+                    id_snapshot_tiles,
+                    near_snapshot_tiles,
+                    id_snapshot_waves,
+                    near_snapshot_waves,
+                    maximum_concurrent_snapshot_tiles,
+                    maximum_concurrent_snapshot_bytes,
+                    maximum_snapshot_columns,
                     id_seconds,
                     id_update_seconds,
                     near_extraction_seconds,
                     lu_update_seconds,
                     elapsed_seconds: batch_started.elapsed().as_secs_f64(),
+                    retained_factor_bytes: retained_memory.total_bytes,
+                    resident_memory_after_id_bytes: memory_after_id.resident_bytes,
+                    peak_resident_memory_after_id_bytes: memory_after_id.peak_resident_bytes,
+                    resident_memory_after_id_update_bytes: memory_after_id_update.resident_bytes,
+                    peak_resident_memory_after_id_update_bytes: memory_after_id_update
+                        .peak_resident_bytes,
+                    resident_memory_after_near_extraction_bytes: memory_after_near_extraction
+                        .resident_bytes,
+                    peak_resident_memory_after_near_extraction_bytes: memory_after_near_extraction
+                        .peak_resident_bytes,
+                    resident_memory_after_lu_update_bytes: memory_after_lu_update.resident_bytes,
+                    peak_resident_memory_after_lu_update_bytes: memory_after_lu_update
+                        .peak_resident_bytes,
+                    resident_memory_bytes: process_memory.resident_bytes,
+                    peak_resident_memory_bytes: process_memory.peak_resident_bytes,
                 });
             }
             inherited_ranks = next_inherited_ranks;
+            let active_columns = active
+                .iter()
+                .enumerate()
+                .filter_map(|(index, &is_active)| is_active.then_some(index))
+                .collect::<Vec<_>>();
+            workspace.finish_level(planned_level.level, &active_columns)?;
             let level_cycles = &cycle_reports[cycles_before..];
             let ranks = level_cycles
                 .iter()
@@ -737,6 +1326,21 @@ where
                 .max()
                 .unwrap_or(0);
             let memory = factor_memory(&cycles, &diagonal);
+            let next_estimate = estimate_level_batch_bytes::<Item>(
+                plan.levels.get(level_position + 1),
+                &active,
+                sample_rows,
+                workspace.has_z(),
+            );
+            let memory_state = workspace.rebalance_memory(WorkspaceMemoryContext {
+                process_resident_bytes: current_process_resident_bytes(),
+                retained_factor_bytes: memory.total_bytes,
+                estimated_next_batch_bytes: next_estimate,
+            })?;
+            if let Some(state) = memory_state {
+                memory_states.push(state);
+            }
+            let process_memory = process_memory_snapshot();
             level_reports.push(LevelReport {
                 level: planned_level.level,
                 boxes: cycles.len() - cycles_before,
@@ -756,6 +1360,12 @@ where
                 retained_id_bytes: memory.id_bytes,
                 retained_elimination_bytes: memory.elimination_bytes,
                 retained_diagonal_bytes: memory.diagonal_bytes,
+                resident_memory_bytes: process_memory.resident_bytes,
+                peak_resident_memory_bytes: process_memory.peak_resident_bytes,
+                sample_cache_budget_bytes: memory_state
+                    .map(|state| state.cache_budget_bytes)
+                    .unwrap_or(0),
+                estimated_next_batch_temporary_bytes: next_estimate,
             });
         }
 
@@ -765,7 +1375,7 @@ where
             .filter_map(|(index, &is_active)| is_active.then_some(index))
             .collect::<Vec<_>>();
         if !active_indices.is_empty() {
-            let state = WorkingSampleProvider { block: &samples };
+            let state = workspace.snapshot(sample_rows, &active_indices)?;
             let blocks = extract_sampled_near_blocks_with_symmetry(
                 &state,
                 sample_rows,
@@ -797,30 +1407,65 @@ where
                 .map_err(SampledCycleError::InvalidPlan)?,
             );
         }
+        workspace.release_resident()?;
         let maximum_sample_rows_used = batch_reports
             .iter()
             .map(|report| report.max_sample_rows)
             .max()
             .unwrap_or(0);
-        let sample_buffer_bytes = sample_block_bytes(&samples);
+        let sample_buffer_bytes = workspace.peak_resident_bytes();
         let factor_memory = factor_memory(&cycles, &diagonal);
+        let apply_pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(rayon_threads.max(1))
+            .stack_size(RSRS_THREAD_STACK_BYTES)
+            .build()
+            .map_err(|error| SampledCycleError::InvalidPlan(error.to_string()))?;
         let factorization = Self {
             dimension,
             cycles,
             active_indices,
             diagonal,
-            apply_pool: pool,
+            apply_pool,
         };
+        let memory_after_factorization = process_memory_snapshot();
+        let adaptive_memory_target_bytes = memory_states
+            .iter()
+            .map(|state| state.total_memory_target_bytes)
+            .max()
+            .unwrap_or(0);
+        let minimum_sample_cache_budget_bytes = memory_states
+            .iter()
+            .map(|state| state.cache_budget_bytes)
+            .min()
+            .unwrap_or(0);
+        let maximum_sample_cache_budget_bytes = memory_states
+            .iter()
+            .map(|state| state.cache_budget_bytes)
+            .max()
+            .unwrap_or(0);
+        let peak_estimated_batch_temporary_bytes = memory_states
+            .iter()
+            .map(|state| state.estimated_next_batch_bytes)
+            .max()
+            .unwrap_or(0);
         let report = FactorizationReport {
             dimension,
-            available_sample_rows: provider.available_rows(),
+            available_sample_rows: workspace.rows(),
             used_sample_rows: sample_rows,
             maximum_sample_rows_used,
             required_sample_rows: plan.required_sample_rows,
-            loading_seconds,
+            loading_seconds: 0.0,
             factorization_seconds: total_start.elapsed().as_secs_f64(),
+            resident_memory_before_loading_bytes: memory_before_loading.resident_bytes,
+            resident_memory_after_loading_bytes: memory_after_loading.resident_bytes,
+            resident_memory_after_factorization_bytes: memory_after_factorization.resident_bytes,
+            peak_resident_memory_bytes: memory_after_factorization.peak_resident_bytes,
             final_active_dofs: factorization.active_indices.len(),
             sample_buffer_bytes,
+            adaptive_memory_target_bytes,
+            minimum_sample_cache_budget_bytes,
+            maximum_sample_cache_budget_bytes,
+            peak_estimated_batch_temporary_bytes,
             factor_memory,
             cycles: cycle_reports,
             batches: batch_reports,
@@ -1217,6 +1862,164 @@ fn filter_active(indices: &[usize], active: &[bool]) -> Vec<usize> {
         .filter(|&index| index < active.len() && active[index])
         .collect()
 }
+
+/// Partition independent joint-batch cycles into read-only snapshot tiles.
+///
+/// The limit is deliberately soft: a single cycle is never split even when
+/// its own near field is wider than the requested number of columns. Updates
+/// are committed by the caller only after every returned tile is complete.
+fn partition_snapshot_tiles(
+    columns_by_item: &[Vec<usize>],
+    storage_blocks_by_item: &[Vec<usize>],
+    column_limit: Option<usize>,
+) -> Vec<Vec<usize>> {
+    if columns_by_item.is_empty() {
+        return Vec::new();
+    }
+    debug_assert_eq!(columns_by_item.len(), storage_blocks_by_item.len());
+    let Some(column_limit) = column_limit.filter(|&limit| limit > 0) else {
+        return vec![(0..columns_by_item.len()).collect()];
+    };
+
+    let mut tiles = Vec::new();
+    let mut remaining = vec![true; columns_by_item.len()];
+    let mut remaining_count = remaining.len();
+    while remaining_count > 0 {
+        let mut current = Vec::new();
+        let mut current_columns = HashSet::new();
+        let mut current_blocks = HashSet::new();
+        loop {
+            let candidate = (0..columns_by_item.len())
+                .filter(|&item_index| remaining[item_index])
+                .filter_map(|item_index| {
+                    let added_columns = columns_by_item[item_index]
+                        .iter()
+                        .filter(|&&column| !current_columns.contains(&column))
+                        .count();
+                    if !current.is_empty()
+                        && current_columns.len().saturating_add(added_columns) > column_limit
+                    {
+                        return None;
+                    }
+                    let block_overlap = storage_blocks_by_item[item_index]
+                        .iter()
+                        .filter(|&&block| current_blocks.contains(&block))
+                        .count();
+                    Some((item_index, block_overlap, added_columns))
+                })
+                .max_by(|left, right| {
+                    left.1
+                        .cmp(&right.1)
+                        .then_with(|| right.2.cmp(&left.2))
+                        .then_with(|| right.0.cmp(&left.0))
+                });
+            let Some((item_index, _, _)) = candidate else {
+                break;
+            };
+            remaining[item_index] = false;
+            remaining_count -= 1;
+            current.push(item_index);
+            current_columns.extend(columns_by_item[item_index].iter().copied());
+            current_blocks.extend(storage_blocks_by_item[item_index].iter().copied());
+        }
+        tiles.push(current);
+    }
+    tiles
+}
+
+fn tile_snapshot_bytes<Item: rlst::RlstScalar>(
+    columns_by_item: &[Vec<usize>],
+    sample_rows_by_item: &[usize],
+    tile: &[usize],
+    has_z: bool,
+) -> usize {
+    let rows = tile
+        .iter()
+        .map(|&item_index| sample_rows_by_item[item_index])
+        .max()
+        .unwrap_or(0);
+    let columns = tile_snapshot_columns(columns_by_item, tile).len();
+    let families = if has_z { 4 } else { 2 };
+    rows.saturating_mul(columns)
+        .saturating_mul(families)
+        .saturating_mul(std::mem::size_of::<Item>())
+}
+
+/// Group snapshot tiles into execution waves. Every snapshot in a wave is
+/// materialized before its box tasks are exposed to Rayon, so the complete
+/// wave observes one immutable pre-update workspace state.
+fn partition_tile_waves<Item: rlst::RlstScalar>(
+    columns_by_item: &[Vec<usize>],
+    sample_rows_by_item: &[usize],
+    tiles: &[Vec<usize>],
+    has_z: bool,
+    memory_ceiling: Option<usize>,
+    policy: TileSchedulingPolicy,
+) -> Vec<Vec<usize>> {
+    if tiles.is_empty() {
+        return Vec::new();
+    }
+    if policy == TileSchedulingPolicy::MemoryFirst {
+        return (0..tiles.len()).map(|tile| vec![tile]).collect();
+    }
+    let Some(memory_ceiling) = memory_ceiling.filter(|&bytes| bytes > 0) else {
+        return vec![(0..tiles.len()).collect()];
+    };
+
+    let tile_bytes = tiles
+        .iter()
+        .map(|tile| tile_snapshot_bytes::<Item>(columns_by_item, sample_rows_by_item, tile, has_z))
+        .collect::<Vec<_>>();
+    let mut waves = Vec::new();
+    let mut current = Vec::new();
+    let mut current_bytes = 0usize;
+    for (tile_index, &bytes) in tile_bytes.iter().enumerate() {
+        if !current.is_empty() && current_bytes.saturating_add(bytes) > memory_ceiling {
+            waves.push(std::mem::take(&mut current));
+            current_bytes = 0;
+        }
+        current.push(tile_index);
+        current_bytes = current_bytes.saturating_add(bytes);
+    }
+    if !current.is_empty() {
+        waves.push(current);
+    }
+    waves
+}
+
+fn effective_snapshot_column_limit<Item: rlst::RlstScalar>(
+    options: &SampledFactorizationOptions<Item>,
+    sample_rows: usize,
+    has_z: bool,
+) -> Option<usize> {
+    let families = if has_z { 4 } else { 2 };
+    let bytes_per_column = sample_rows
+        .saturating_mul(std::mem::size_of::<Item>())
+        .saturating_mul(families);
+    let memory_limit = options.maximum_batch_workspace_bytes.map(|bytes| {
+        if bytes_per_column == 0 {
+            usize::MAX
+        } else {
+            (bytes / bytes_per_column).max(1)
+        }
+    });
+    match (options.snapshot_tile_columns, memory_limit) {
+        (Some(columns), Some(memory_columns)) => Some(columns.min(memory_columns).max(1)),
+        (Some(columns), None) => Some(columns.max(1)),
+        (None, Some(memory_columns)) => Some(memory_columns),
+        (None, None) => None,
+    }
+}
+
+fn tile_snapshot_columns(columns_by_item: &[Vec<usize>], tile: &[usize]) -> Vec<usize> {
+    let mut columns = tile
+        .iter()
+        .flat_map(|&item_index| columns_by_item[item_index].iter().copied())
+        .collect::<Vec<_>>();
+    columns.sort_unstable();
+    columns.dedup();
+    columns
+}
 fn conjugate_in_place<Item: Lapack>(matrix: &mut DynArray<Item, 2>) {
     for value in matrix
         .data_mut()
@@ -1245,10 +2048,139 @@ fn transpose_copy<Item: Lapack>(source: &DynArray<Item, 2>, conjugate: bool) -> 
 mod tests {
     use super::*;
     use crate::{
+        elementary_factor::ElementaryFactor,
         sampled_id::InMemorySampleProvider,
         scheduling::{FactorizationPlan, PlannedBatch, PlannedLevel},
     };
     use rlst::{base_types::c64, RlstScalar};
+
+    #[test]
+    fn snapshot_tiles_use_a_soft_union_of_columns_limit() {
+        let columns = vec![vec![0, 1], vec![1, 2], vec![4, 5], vec![5, 6, 7, 8]];
+        assert_eq!(
+            partition_snapshot_tiles(&columns, &columns, None),
+            vec![vec![0, 1, 2, 3]]
+        );
+        assert_eq!(
+            partition_snapshot_tiles(&columns, &columns, Some(3)),
+            vec![vec![0, 1], vec![2], vec![3]]
+        );
+        assert_eq!(tile_snapshot_columns(&columns, &[0, 1]), vec![0, 1, 2]);
+        // A single cycle is never split, even if it exceeds the soft cap.
+        assert_eq!(tile_snapshot_columns(&columns, &[3]), vec![5, 6, 7, 8]);
+    }
+
+    #[test]
+    fn snapshot_tiles_group_items_by_backing_block_overlap() {
+        let columns = vec![vec![0, 1], vec![100, 101], vec![2, 3]];
+        let storage_blocks = vec![vec![0], vec![9], vec![0]];
+        assert_eq!(
+            partition_snapshot_tiles(&columns, &storage_blocks, Some(4)),
+            vec![vec![0, 2], vec![1]]
+        );
+    }
+
+    #[test]
+    fn parallelism_first_packs_tiles_into_memory_bounded_waves() {
+        let columns = vec![vec![0, 1], vec![2, 3], vec![4, 5]];
+        let rows = vec![10, 10, 10];
+        let tiles = vec![vec![0], vec![1], vec![2]];
+        let bytes_per_tile = 10 * 2 * 2 * std::mem::size_of::<f64>();
+        assert_eq!(
+            partition_tile_waves::<f64>(
+                &columns,
+                &rows,
+                &tiles,
+                false,
+                Some(2 * bytes_per_tile),
+                TileSchedulingPolicy::ParallelismFirst,
+            ),
+            vec![vec![0, 1], vec![2]]
+        );
+        assert_eq!(
+            partition_tile_waves::<f64>(
+                &columns,
+                &rows,
+                &tiles,
+                false,
+                Some(3 * bytes_per_tile),
+                TileSchedulingPolicy::MemoryFirst,
+            ),
+            vec![vec![0], vec![1], vec![2]]
+        );
+    }
+
+    #[test]
+    fn compact_parallel_updates_match_sequential_updates_with_shared_context() {
+        let make_factor = |target, scale| {
+            let mut update = DynArray::<f64, 2>::from_shape([1, 1]);
+            update[[0, 0]] = scale;
+            ElementaryFactor::new(4, vec![0], vec![target], update).unwrap()
+        };
+        let first = make_factor(1, 0.25);
+        let second = make_factor(2, -0.75);
+        let factors = vec![&first, &second];
+        let mut input = DynArray::<f64, 2>::from_shape([3, 4]);
+        for row in 0..3 {
+            for column in 0..4 {
+                input[[row, column]] = (4 * row + column + 1) as f64;
+            }
+        }
+
+        let mut sequential = copy_matrix(&input);
+        first.apply_right_in_place(&mut sequential, FactorMode::Transpose, false);
+        second.apply_right_in_place(&mut sequential, FactorMode::Transpose, false);
+
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let mut parallel = input;
+        parallel_commit_right_updates(&pool, &factors, &mut parallel, |factor, state| {
+            Ok(factor.right_update(state, FactorMode::Transpose, false))
+        })
+        .unwrap();
+
+        for row in 0..3 {
+            for column in 0..4 {
+                assert_eq!(parallel[[row, column]], sequential[[row, column]]);
+            }
+        }
+    }
+
+    #[test]
+    fn compact_parallel_updates_accumulate_overlapping_destinations() {
+        let make_factor = |source, scale| {
+            let mut update = DynArray::<f64, 2>::from_shape([1, 1]);
+            update[[0, 0]] = scale;
+            ElementaryFactor::new(4, vec![source], vec![2], update).unwrap()
+        };
+        let first = make_factor(0, 0.25);
+        let second = make_factor(1, -0.75);
+        let factors = vec![&first, &second];
+        let mut target = DynArray::<f64, 2>::from_shape([3, 4]);
+        for row in 0..3 {
+            for column in 0..4 {
+                target[[row, column]] = (4 * row + column + 1) as f64;
+            }
+        }
+        let mut sequential = copy_matrix(&target);
+        first.apply_right_in_place(&mut sequential, FactorMode::Transpose, false);
+        second.apply_right_in_place(&mut sequential, FactorMode::Transpose, false);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        parallel_commit_right_updates(&pool, &factors, &mut target, |factor, state| {
+            Ok(factor.right_update(state, FactorMode::Transpose, false))
+        })
+        .unwrap();
+        for row in 0..3 {
+            for column in 0..4 {
+                assert_eq!(target[[row, column]], sequential[[row, column]]);
+            }
+        }
+    }
 
     #[test]
     fn two_level_sample_state_remains_consistent_and_operator_inverts() {
@@ -1286,14 +2218,24 @@ mod tests {
         )
         .unwrap();
         let levels = vec![
-            vec![SampledCyclePlan {
-                box_id: 0,
-                parent_id: None,
-                target_indices: vec![0, 1, 2, 3],
-                near_indices: vec![0, 1, 2, 3, 4, 5, 6, 7],
-                rank: 2,
-                sample_rows: None,
-            }],
+            vec![
+                SampledCyclePlan {
+                    box_id: 0,
+                    parent_id: None,
+                    target_indices: vec![0, 1, 2, 3],
+                    near_indices: vec![0, 1, 2, 3, 4, 5],
+                    rank: 2,
+                    sample_rows: None,
+                },
+                SampledCyclePlan {
+                    box_id: 1,
+                    parent_id: None,
+                    target_indices: vec![8, 9, 10, 11],
+                    near_indices: vec![6, 7, 8, 9, 10, 11],
+                    rank: 2,
+                    sample_rows: None,
+                },
+            ],
             vec![SampledCyclePlan {
                 box_id: 0,
                 parent_id: None,
@@ -1316,7 +2258,7 @@ mod tests {
             RegularizedLeastSquaresMethod::Cholesky,
         )
         .unwrap();
-        assert_eq!(factors.cycles().len(), 2);
+        assert_eq!(factors.cycles().len(), 3);
         let mut rhs = DynArray::<c64, 2>::from_shape([n, 2]);
         for row in 0..n {
             for column in 0..2 {
@@ -1385,6 +2327,11 @@ mod tests {
                 method: PivotMethod::LuHybrid,
                 shift: 0.0,
             },
+            snapshot_tile_columns: None,
+            maximum_batch_workspace_bytes: None,
+            tile_scheduling_policy: TileSchedulingPolicy::ParallelismFirst,
+            reuse_worker_workspaces: true,
+            rayon_threads_by_level: None,
         };
         let (serial_factors, report) =
             SampledMultilevelFactorization::factorize_planned_with_report_and_options(
@@ -1392,28 +2339,35 @@ mod tests {
                 n,
                 &plan,
                 IdMethod::Rrqr,
-                options,
+                        options.clone(),
                 1,
                 MatrixSymmetry::General,
             )
             .unwrap();
-        let (parallel_factors, _) =
+        let (tiled_factors, tiled_report) =
             SampledMultilevelFactorization::factorize_planned_with_report_and_options(
                 &provider,
                 n,
                 &plan,
                 IdMethod::Rrqr,
-                options,
+                SampledFactorizationOptions {
+                    maximum_batch_workspace_bytes: Some(n * 6 * 4 * std::mem::size_of::<c64>()),
+                    reuse_worker_workspaces: false,
+                    ..options
+                },
                 4,
                 MatrixSymmetry::General,
             )
             .unwrap();
+        assert_eq!(tiled_report.batches[0].id_snapshot_tiles, 2);
+        assert_eq!(tiled_report.batches[0].near_snapshot_tiles, 2);
+        assert_eq!(tiled_report.batches[0].maximum_snapshot_columns, 6);
         assert_eq!(report.batches.len(), 2);
         assert_eq!(report.batches[0].active_dofs_before, 12);
-        assert_eq!(report.batches[0].active_dofs_after, 10);
-        assert_eq!(report.batches[1].active_dofs_before, 10);
-        assert_eq!(report.batches[1].active_dofs_after, 8);
-        assert_eq!(report.cycles[1].near_size, 8);
+        assert_eq!(report.batches[0].active_dofs_after, 8);
+        assert_eq!(report.batches[1].active_dofs_before, 8);
+        assert_eq!(report.batches[1].active_dofs_after, 6);
+        assert_eq!(report.cycles[2].near_size, 7);
         assert_eq!(report.maximum_sample_rows_used, n);
         assert_eq!(
             report.sample_buffer_bytes,
@@ -1426,8 +2380,8 @@ mod tests {
                 + report.factor_memory.diagonal_bytes
         );
         assert!(report.factor_memory.total_bytes > 0);
-        assert_eq!(report.factor_memory.id_count, 2);
-        assert_eq!(report.factor_memory.elimination_count, 2);
+        assert_eq!(report.factor_memory.id_count, 3);
+        assert_eq!(report.factor_memory.elimination_count, 3);
         assert!(report
             .levels
             .windows(2)
@@ -1441,12 +2395,11 @@ mod tests {
         ] {
             for inverse in [false, true] {
                 let serial = serial_factors.apply(&rhs, mode, inverse).unwrap();
-                let parallel = parallel_factors.apply(&rhs, mode, inverse).unwrap();
+                let tiled = tiled_factors.apply(&rhs, mode, inverse).unwrap();
                 for row in 0..n {
                     for column in 0..2 {
                         assert!(
-                            RlstScalar::abs(serial[[row, column]] - parallel[[row, column]])
-                                < 2.0e-12
+                            RlstScalar::abs(serial[[row, column]] - tiled[[row, column]]) < 2.0e-12
                         );
                     }
                 }
@@ -1488,6 +2441,11 @@ mod tests {
                         method: PivotMethod::Lu,
                         shift: 0.0,
                     },
+                    snapshot_tile_columns: None,
+                    maximum_batch_workspace_bytes: None,
+                    tile_scheduling_policy: TileSchedulingPolicy::ParallelismFirst,
+                    reuse_worker_workspaces: true,
+                    rayon_threads_by_level: None,
                 },
                 1,
                 MatrixSymmetry::General,

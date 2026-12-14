@@ -4,7 +4,7 @@ use crate::{
         commit_left_update, commit_right_update, FactorMode, IndexedLeftUpdate, IndexedRightUpdate,
     },
 };
-use rlst::{base_types::RlstResult, dense::array::DynArray, Lapack};
+use rlst::{base_types::RlstResult, dense::array::DynArray, dot_blas, EvaluateArray, Gemm, Lapack};
 use std::collections::HashSet;
 
 /// An indexed elementary factor whose update is retained as `P^-1 R`.
@@ -19,7 +19,7 @@ pub struct ComposedElementaryFactor<Item: Lapack> {
     rectangular: DynArray<Item, 2>,
 }
 
-impl<Item: Lapack> ComposedElementaryFactor<Item> {
+impl<Item: Lapack + Gemm> ComposedElementaryFactor<Item> {
     pub fn new(
         dimension: usize,
         source_indices: Vec<usize>,
@@ -94,32 +94,26 @@ impl<Item: Lapack> ComposedElementaryFactor<Item> {
     }
 
     fn rectangular_left(&self, input: &DynArray<Item, 2>, mode: FactorMode) -> DynArray<Item, 2> {
-        let output_rows = match mode {
-            FactorMode::NoTrans | FactorMode::Conjugate => self.rectangular.shape()[0],
-            FactorMode::Transpose | FactorMode::Adjoint => self.rectangular.shape()[1],
-        };
         let inner = match mode {
             FactorMode::NoTrans | FactorMode::Conjugate => self.rectangular.shape()[1],
             FactorMode::Transpose | FactorMode::Adjoint => self.rectangular.shape()[0],
         };
         assert_eq!(input.shape()[0], inner);
-        let mut result = DynArray::<Item, 2>::from_shape([output_rows, input.shape()[1]]);
-        for row in 0..output_rows {
-            for column in 0..input.shape()[1] {
-                let mut value = Item::zero();
-                for index in 0..inner {
-                    let coefficient = match mode {
-                        FactorMode::NoTrans => self.rectangular[[row, index]],
-                        FactorMode::Transpose => self.rectangular[[index, row]],
-                        FactorMode::Adjoint => self.rectangular[[index, row]].conj(),
-                        FactorMode::Conjugate => self.rectangular[[row, index]].conj(),
-                    };
-                    value += coefficient * input[[index, column]];
-                }
-                result[[row, column]] = value;
+        match mode {
+            FactorMode::NoTrans => dot_blas!(self.rectangular.r(), input.r()),
+            FactorMode::Transpose => {
+                let operator = self.rectangular.r().transpose().eval();
+                dot_blas!(operator.r(), input.r())
+            }
+            FactorMode::Adjoint => {
+                let operator = self.rectangular.r().conj().transpose().eval();
+                dot_blas!(operator.r(), input.r())
+            }
+            FactorMode::Conjugate => {
+                let operator = self.rectangular.r().conj().eval();
+                dot_blas!(operator.r(), input.r())
             }
         }
-        result
     }
 
     fn left_update(
@@ -226,14 +220,13 @@ impl<Item: Lapack> ComposedElementaryFactor<Item> {
         inverse: bool,
     ) -> RlstResult<IndexedRightUpdate<Item>> {
         assert_eq!(target.shape()[1], self.dimension);
-        let rows = target.shape()[0];
         let left_mode = match mode {
             FactorMode::NoTrans => FactorMode::Transpose,
             FactorMode::Transpose => FactorMode::NoTrans,
             FactorMode::Adjoint => FactorMode::Conjugate,
             FactorMode::Conjugate => FactorMode::Adjoint,
         };
-        let (source, destination) = self.source_and_destination(left_mode);
+        let source = self.source_and_destination(left_mode).0;
 
         // Applying from the right is equivalent to applying the corresponding
         // transposed mode from the left to target^T.  Materialising target^T
@@ -242,10 +235,45 @@ impl<Item: Lapack> ComposedElementaryFactor<Item> {
         // then scatter only the indexed rows that it changes.  This is the
         // same local update used by historical joint RSRS and makes eliminated
         // ambient DOFs free in all subsequent sample updates.
+        let rows = target.shape()[0];
+        let mut gathered = DynArray::<Item, 2>::from_shape([rows, source.len()]);
+        for row in 0..rows {
+            for (local, &global) in source.iter().enumerate() {
+                gathered[[row, local]] = target[[row, global]];
+            }
+        }
+        self.indexed_right_update_gathered(&gathered, mode, inverse)
+    }
+
+    pub(crate) fn right_source_indices(&self, mode: FactorMode) -> &[usize] {
+        let left_mode = match mode {
+            FactorMode::NoTrans => FactorMode::Transpose,
+            FactorMode::Transpose => FactorMode::NoTrans,
+            FactorMode::Adjoint => FactorMode::Conjugate,
+            FactorMode::Conjugate => FactorMode::Adjoint,
+        };
+        self.source_and_destination(left_mode).0
+    }
+
+    pub(crate) fn indexed_right_update_gathered(
+        &self,
+        gathered: &DynArray<Item, 2>,
+        mode: FactorMode,
+        inverse: bool,
+    ) -> RlstResult<IndexedRightUpdate<Item>> {
+        let left_mode = match mode {
+            FactorMode::NoTrans => FactorMode::Transpose,
+            FactorMode::Transpose => FactorMode::NoTrans,
+            FactorMode::Adjoint => FactorMode::Conjugate,
+            FactorMode::Conjugate => FactorMode::Adjoint,
+        };
+        let (source, destination) = self.source_and_destination(left_mode);
+        assert_eq!(gathered.shape()[1], source.len());
+        let rows = gathered.shape()[0];
         let mut local = DynArray::<Item, 2>::from_shape([source.len(), rows]);
-        for (local_row, &global_column) in source.iter().enumerate() {
+        for local_row in 0..source.len() {
             for row in 0..rows {
-                local[[local_row, row]] = target[[row, global_column]];
+                local[[local_row, row]] = gathered[[row, local_row]];
             }
         }
         let delta = self.left_update(&mut local, left_mode)?;
@@ -298,7 +326,7 @@ mod tests {
 
     fn check<Item, Make>(make: Make, tolerance: Item::Real)
     where
-        Item: Lapack,
+        Item: Lapack + Gemm,
         Make: Fn(f64, f64) -> Item,
     {
         let mut pivot = DynArray::<Item, 2>::from_shape([2, 2]);

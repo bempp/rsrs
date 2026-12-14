@@ -198,7 +198,35 @@ impl<Item: RlstScalar> ElementaryFactor<Item> {
         inverse: bool,
     ) -> IndexedRightUpdate<Item> {
         assert_eq!(target.shape()[1], self.dimension);
+        let source = match mode {
+            FactorMode::NoTrans | FactorMode::Conjugate => &self.target_indices,
+            FactorMode::Transpose | FactorMode::Adjoint => &self.source_indices,
+        };
         let rows = target.shape()[0];
+        let mut gathered = DynArray::<Item, 2>::from_shape([rows, source.len()]);
+        for row in 0..rows {
+            for (local, &global) in source.iter().enumerate() {
+                gathered[[row, local]] = target[[row, global]];
+            }
+        }
+        self.right_update_gathered(&gathered, mode, inverse)
+    }
+
+    pub(crate) fn right_source_indices(&self, mode: FactorMode) -> &[usize] {
+        match mode {
+            FactorMode::NoTrans | FactorMode::Conjugate => &self.target_indices,
+            FactorMode::Transpose | FactorMode::Adjoint => &self.source_indices,
+        }
+    }
+
+    /// Compute a right-application delta from columns already gathered in the
+    /// exact order returned by [`Self::right_source_indices`].
+    pub(crate) fn right_update_gathered(
+        &self,
+        gathered: &DynArray<Item, 2>,
+        mode: FactorMode,
+        inverse: bool,
+    ) -> IndexedRightUpdate<Item> {
         let (source, destination) = match mode {
             FactorMode::NoTrans | FactorMode::Conjugate => {
                 (&self.target_indices, &self.source_indices)
@@ -207,6 +235,8 @@ impl<Item: RlstScalar> ElementaryFactor<Item> {
                 (&self.source_indices, &self.target_indices)
             }
         };
+        assert_eq!(gathered.shape()[1], source.len());
+        let rows = gathered.shape()[0];
         let mut delta = DynArray::<Item, 2>::from_shape([rows, destination.len()]);
         for row in 0..rows {
             for output in 0..destination.len() {
@@ -218,7 +248,7 @@ impl<Item: RlstScalar> ElementaryFactor<Item> {
                         FactorMode::Transpose => self.update[[output, input]],
                         FactorMode::Adjoint => self.update[[output, input]].conj(),
                     };
-                    value += target[[row, source[input]]] * coefficient;
+                    value += gathered[[row, input]] * coefficient;
                 }
                 delta[[row, output]] = value;
             }

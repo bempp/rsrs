@@ -3,6 +3,7 @@ members = [
     "crates/rsrs",
     "crates/rsrs-core",
     "crates/rsrs-octree",
+    "crates/rsrs-sampling",
     "crates/rsrs-samples",
     "bindings/python",
 ]
@@ -10,6 +11,7 @@ default-members = [
     "crates/rsrs",
     "crates/rsrs-core",
     "crates/rsrs-octree",
+    "crates/rsrs-sampling",
     "crates/rsrs-samples",
 ]
 resolver = "2"
@@ -26,7 +28,7 @@ homepage = "https://github.com/bempp/rsrs"
 repository = "https://github.com/bempp/rsrs"
 
 [workspace.dependencies]
-rlst = { git = "https://github.com/ignacia-fp/rlst.git", rev = "c379800dc2db222f0282c25b71d3e88f50926246" }
+rlst = { git = "https://github.com/ignacia-fp/rlst.git", rev = "cf50fef82455e15417019fe0963ae3b3bae0dfdf" }
 
 [profile.release]
 debug = 1

@@ -7,7 +7,7 @@ use crate::{
 use rlst::{
     base_types::RlstResult,
     dense::{array::DynArray, linalg::lapack::interpolative_decomposition::MatrixId},
-    Lapack,
+    Gemm, Lapack,
 };
 use std::collections::HashSet;
 
@@ -16,7 +16,7 @@ use std::collections::HashSet;
 /// This is intentionally independent of the tree and sampling scheduler. It
 /// establishes the factor signs, ID permutation, and reconstruction ordering
 /// that the multilevel implementation will reuse.
-pub struct DenseSkeletonizationCycle<Item: MatrixId + Lapack> {
+pub struct DenseSkeletonizationCycle<Item: MatrixId + Lapack + Gemm> {
     dimension: usize,
     skeleton_indices: Vec<usize>,
     redundant_indices: Vec<usize>,
@@ -26,7 +26,7 @@ pub struct DenseSkeletonizationCycle<Item: MatrixId + Lapack> {
     upper_factor: ComposedElementaryFactor<Item>,
 }
 
-impl<Item: MatrixId + Lapack> DenseSkeletonizationCycle<Item> {
+impl<Item: MatrixId + Lapack + Gemm> DenseSkeletonizationCycle<Item> {
     pub fn factorize(
         matrix: &DynArray<Item, 2>,
         target_indices: &[usize],
@@ -242,7 +242,7 @@ mod tests {
 
     fn check<Item, Make>(make: Make, tolerance: Item::Real)
     where
-        Item: MatrixId + Lapack,
+        Item: MatrixId + Lapack + Gemm,
         Make: Fn(f64, f64) -> Item,
     {
         let n = 8;

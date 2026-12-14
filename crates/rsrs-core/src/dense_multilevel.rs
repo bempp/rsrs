@@ -5,7 +5,7 @@ use crate::{
 use rlst::{
     base_types::RlstResult,
     dense::{array::DynArray, linalg::lapack::interpolative_decomposition::MatrixId},
-    Lapack,
+    Gemm, Lapack,
 };
 
 #[derive(Debug, Clone)]
@@ -55,7 +55,7 @@ pub fn dense_levels_from_plan(
         .collect())
 }
 
-pub struct ExecutedDenseCycle<Item: MatrixId + Lapack> {
+pub struct ExecutedDenseCycle<Item: MatrixId + Lapack + Gemm> {
     pub level: usize,
     pub batch: usize,
     pub cycle: DenseSkeletonizationCycle<Item>,
@@ -65,13 +65,13 @@ pub struct ExecutedDenseCycle<Item: MatrixId + Lapack> {
 ///
 /// Levels and batches are retained explicitly even though execution is serial;
 /// this is the correctness reference that the Rayon scheduler will later use.
-pub struct DenseMultilevelFactorization<Item: MatrixId + Lapack> {
+pub struct DenseMultilevelFactorization<Item: MatrixId + Lapack + Gemm> {
     dimension: usize,
     cycles: Vec<ExecutedDenseCycle<Item>>,
     active_indices: Vec<usize>,
 }
 
-impl<Item: MatrixId + Lapack> DenseMultilevelFactorization<Item> {
+impl<Item: MatrixId + Lapack + Gemm> DenseMultilevelFactorization<Item> {
     pub fn factorize(
         matrix: &DynArray<Item, 2>,
         levels: &[Vec<DenseCyclePlan>],
@@ -214,7 +214,7 @@ mod tests {
 
     fn check<Item, Make>(make: Make, tolerance: Item::Real)
     where
-        Item: MatrixId + Lapack,
+        Item: MatrixId + Lapack + Gemm,
         Make: Fn(f64, f64) -> Item,
     {
         let n = 10;

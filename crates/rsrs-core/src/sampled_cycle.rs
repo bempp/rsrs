@@ -6,10 +6,15 @@ use crate::{
     diagonal_block::SquareBlock,
     elementary_factor::{ElementaryFactor, FactorMode, IndexedLeftUpdate, IndexedRightUpdate},
     interpolative_decomposition::{IdMethod, IdRankSelection},
-    regularized_least_squares::{Regularization, RegularizedLeastSquaresMethod},
+    regularized_least_squares::{
+        Regularization, RegularizedLeastSquaresMethod, RegularizedLeastSquaresWorkspace,
+    },
     sampled_id::{
         compute_sampled_id_with_combination_and_nullification,
-        extract_sampled_near_blocks_with_symmetry, IdCombination, SampleError, SampleProvider,
+        compute_sampled_id_with_combination_and_nullification_and_workspace,
+        extract_sampled_near_blocks_with_symmetry,
+        extract_sampled_near_blocks_with_symmetry_and_workspace, IdCombination, SampleError,
+        SampleProvider,
     },
     sampled_options::{
         ExtractionOptions, NullificationMethod, PivotOptions, SampledFactorizationOptions,
@@ -18,7 +23,7 @@ use crate::{
 use num::Zero;
 use rlst::{
     dense::{array::DynArray, linalg::lapack::interpolative_decomposition::MatrixId},
-    Gemm, Lapack,
+    Gemm, HermitianRankK, Lapack,
 };
 use std::{collections::HashMap, error::Error, fmt};
 
@@ -81,7 +86,7 @@ pub struct PreparedSampledCycle<Item: MatrixId + Lapack> {
     symmetry: MatrixSymmetry,
 }
 
-fn elimination_factor<Item: Lapack>(
+fn elimination_factor<Item: Lapack + Gemm>(
     dimension: usize,
     source_indices: Vec<usize>,
     target_indices: Vec<usize>,
@@ -132,6 +137,20 @@ impl<Item: MatrixId + Lapack> PreparedSampledCycle<Item> {
         &self.redundant_indices
     }
 
+    pub(crate) fn id_right_source_indices(&self, mode: FactorMode) -> &[usize] {
+        self.id_factor.right_source_indices(mode)
+    }
+
+    pub(crate) fn id_right_update_gathered(
+        &self,
+        gathered: &DynArray<Item, 2>,
+        mode: FactorMode,
+        inverse: bool,
+    ) -> IndexedRightUpdate<Item> {
+        self.id_factor
+            .right_update_gathered(gathered, mode, inverse)
+    }
+
     pub fn update_samples_id(
         &self,
         samples: &mut crate::sampled_id::SampleBlock<Item>,
@@ -158,7 +177,7 @@ impl<Item: MatrixId + Lapack> PreparedSampledCycle<Item> {
     }
 }
 
-impl<Item: MatrixId + Lapack + Gemm> SampledSkeletonizationCycle<Item>
+impl<Item: MatrixId + Lapack + Gemm + HermitianRankK> SampledSkeletonizationCycle<Item>
 where
     Item::Real: Into<Item>,
 {
@@ -172,6 +191,31 @@ where
         id_method: IdMethod<Item::Real>,
         options: SampledFactorizationOptions<Item>,
         symmetry: MatrixSymmetry,
+    ) -> Result<PreparedSampledCycle<Item>, SampledCycleError> {
+        Self::prepare_ranked_with_options_and_workspace(
+            provider,
+            sample_rows,
+            target_indices,
+            near_indices,
+            rank_selection,
+            id_method,
+            options,
+            symmetry,
+            &mut RegularizedLeastSquaresWorkspace::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_ranked_with_options_and_workspace<Provider: SampleProvider<Item>>(
+        provider: &Provider,
+        sample_rows: usize,
+        target_indices: &[usize],
+        near_indices: &[usize],
+        rank_selection: IdRankSelection<Item::Real>,
+        id_method: IdMethod<Item::Real>,
+        options: SampledFactorizationOptions<Item>,
+        symmetry: MatrixSymmetry,
+        workspace: &mut RegularizedLeastSquaresWorkspace<Item>,
     ) -> Result<PreparedSampledCycle<Item>, SampledCycleError> {
         if provider.dimension() == 0 || target_indices.len() < 2 {
             return Err(SampledCycleError::InvalidPlan(
@@ -190,7 +234,7 @@ where
             MatrixSymmetry::General => IdCombination::Concat,
             MatrixSymmetry::Symmetric | MatrixSymmetry::Hermitian => IdCombination::YOnly,
         };
-        let sampled_id = compute_sampled_id_with_combination_and_nullification(
+        let sampled_id = compute_sampled_id_with_combination_and_nullification_and_workspace(
             provider,
             sample_rows,
             target_indices,
@@ -199,16 +243,24 @@ where
             id_method,
             options.nullification,
             combination,
+            workspace,
         )?;
-        let rank = sampled_id.id.rank;
+        let crate::sampled_id::SampledIdResult {
+            id,
+            nullified_panel,
+            ..
+        } = sampled_id;
+        // The decomposition owns its permutation and interpolation data; the
+        // dense candidate is no longer needed by production factorization.
+        workspace.recycle_candidate(nullified_panel);
+        let rank = id.rank;
         if rank == 0 || rank >= target_indices.len() {
             return Err(SampledCycleError::NotCompressible {
                 rank,
                 target_size: target_indices.len(),
             });
         }
-        let ordered = sampled_id
-            .id
+        let ordered = id
             .perm
             .iter()
             .map(|&local| target_indices[local])
@@ -219,8 +271,7 @@ where
             DynArray::<Item, 2>::from_shape([redundant_indices.len(), skeleton_indices.len()]);
         for redundant in 0..redundant_indices.len() {
             for skeleton in 0..skeleton_indices.len() {
-                interpolation[[redundant, skeleton]] =
-                    sampled_id.id.id_mat[[redundant, skeleton]].conj();
+                interpolation[[redundant, skeleton]] = id.id_mat[[redundant, skeleton]].conj();
             }
         }
         let id_factor = ElementaryFactor::new(
@@ -246,6 +297,24 @@ where
         near_indices: &[usize],
         options: SampledFactorizationOptions<Item>,
     ) -> Result<Self, SampledCycleError> {
+        Self::finish_after_id_with_workspace(
+            provider,
+            sample_rows,
+            prepared,
+            near_indices,
+            options,
+            &mut RegularizedLeastSquaresWorkspace::default(),
+        )
+    }
+
+    pub fn finish_after_id_with_workspace<Provider: SampleProvider<Item>>(
+        provider: &Provider,
+        sample_rows: usize,
+        prepared: PreparedSampledCycle<Item>,
+        near_indices: &[usize],
+        options: SampledFactorizationOptions<Item>,
+        workspace: &mut RegularizedLeastSquaresWorkspace<Item>,
+    ) -> Result<Self, SampledCycleError> {
         let redundant_lookup = prepared
             .redundant_indices
             .iter()
@@ -267,7 +336,7 @@ where
             .collect::<Vec<_>>();
         remaining_indices.sort_unstable();
         remaining_indices.dedup();
-        let blocks = extract_sampled_near_blocks_with_symmetry(
+        let blocks = extract_sampled_near_blocks_with_symmetry_and_workspace(
             provider,
             sample_rows,
             &prepared.redundant_indices,
@@ -275,6 +344,7 @@ where
             options.near_extraction.regularization,
             options.near_extraction.solver,
             prepared.symmetry,
+            workspace,
         )?;
         let near_position = positions(near_indices);
         let upper_pivot = select_columns_by_global(
@@ -293,28 +363,51 @@ where
             options.near_pivot,
         )?;
         let lower_factor = if prepared.symmetry == MatrixSymmetry::General {
-            let lower_as_rows = transpose_copy(&blocks.near_by_target);
-            let lower_pivot = select_columns_by_global(
+            let mut lower_as_rows = workspace.take_panel_a([
+                blocks.near_by_target.shape()[1],
+                blocks.near_by_target.shape()[0],
+            ]);
+            transpose_copy_into(&blocks.near_by_target, &mut lower_as_rows);
+            let mut lower_pivot = workspace
+                .take_panel_b([lower_as_rows.shape()[0], prepared.redundant_indices.len()]);
+            select_columns_by_global_into(
                 &lower_as_rows,
                 &near_position,
                 &prepared.redundant_indices,
+                &mut lower_pivot,
             );
-            let mut lower_transpose =
-                select_columns_by_global(&lower_as_rows, &near_position, &remaining_indices);
-            SquareBlock::from_pivot_method(
+            let pivot_result = SquareBlock::from_pivot_method(
                 &lower_pivot,
                 options.near_pivot.method,
                 options.near_pivot.shift,
-            )
-            .map_err(|error| SampledCycleError::LinearAlgebra(error.to_string()))?
-            .apply_left_in_place(&mut lower_transpose, FactorMode::NoTrans, true)
-            .map_err(|error| SampledCycleError::LinearAlgebra(error.to_string()))?;
+            );
+            workspace.recycle_panel_b(lower_pivot);
+            let pivot = pivot_result
+                .map_err(|error| SampledCycleError::LinearAlgebra(error.to_string()))?;
+            let mut lower_transpose =
+                workspace.take_panel_b([lower_as_rows.shape()[0], remaining_indices.len()]);
+            select_columns_by_global_into(
+                &lower_as_rows,
+                &near_position,
+                &remaining_indices,
+                &mut lower_transpose,
+            );
+            let apply_result =
+                pivot.apply_left_in_place(&mut lower_transpose, FactorMode::NoTrans, true);
+            if let Err(error) = apply_result {
+                workspace.recycle_panel_a(lower_as_rows);
+                workspace.recycle_panel_b(lower_transpose);
+                return Err(SampledCycleError::LinearAlgebra(error.to_string()));
+            }
+            let materialized_lower = transpose_copy(&lower_transpose);
+            workspace.recycle_panel_a(lower_as_rows);
+            workspace.recycle_panel_b(lower_transpose);
             Some(
                 ElementaryFactor::new(
                     provider.dimension(),
                     prepared.redundant_indices.clone(),
                     remaining_indices.clone(),
-                    transpose_copy(&lower_transpose),
+                    materialized_lower,
                 )
                 .map_err(SampledCycleError::InvalidPlan)?,
             )
@@ -420,6 +513,12 @@ where
                     method: PivotMethod::Lu,
                     shift: Item::Real::zero(),
                 },
+                snapshot_tile_columns: None,
+                maximum_batch_workspace_bytes: None,
+                tile_scheduling_policy:
+                    crate::configuration::TileSchedulingPolicy::ParallelismFirst,
+                reuse_worker_workspaces: true,
+                rayon_threads_by_level: None,
             },
             symmetry,
         )
@@ -814,6 +913,28 @@ where
                 .map_err(|error| SampledCycleError::LinearAlgebra(error.to_string()))
         }
     }
+    pub(crate) fn lower_right_source_indices(&self, mode: FactorMode) -> &[usize] {
+        if let Some(lower) = &self.lower_factor {
+            lower.right_source_indices(mode)
+        } else {
+            self.upper_factor
+                .right_source_indices(partner_mode(self.symmetry, mode))
+        }
+    }
+    pub(crate) fn lower_right_update_gathered(
+        &self,
+        gathered: &DynArray<Item, 2>,
+        mode: FactorMode,
+        inverse: bool,
+    ) -> Result<IndexedRightUpdate<Item>, SampledCycleError> {
+        if let Some(lower) = &self.lower_factor {
+            Ok(lower.right_update_gathered(gathered, mode, inverse))
+        } else {
+            self.upper_factor
+                .indexed_right_update_gathered(gathered, partner_mode(self.symmetry, mode), inverse)
+                .map_err(|error| SampledCycleError::LinearAlgebra(error.to_string()))
+        }
+    }
     pub(crate) fn upper_left_update(
         &self,
         target: &DynArray<Item, 2>,
@@ -832,6 +953,19 @@ where
     ) -> Result<IndexedRightUpdate<Item>, SampledCycleError> {
         self.upper_factor
             .indexed_right_update(target, mode, inverse)
+            .map_err(|error| SampledCycleError::LinearAlgebra(error.to_string()))
+    }
+    pub(crate) fn upper_right_source_indices(&self, mode: FactorMode) -> &[usize] {
+        self.upper_factor.right_source_indices(mode)
+    }
+    pub(crate) fn upper_right_update_gathered(
+        &self,
+        gathered: &DynArray<Item, 2>,
+        mode: FactorMode,
+        inverse: bool,
+    ) -> Result<IndexedRightUpdate<Item>, SampledCycleError> {
+        self.upper_factor
+            .indexed_right_update_gathered(gathered, mode, inverse)
             .map_err(|error| SampledCycleError::LinearAlgebra(error.to_string()))
     }
 }
@@ -870,12 +1004,22 @@ fn select_columns_by_global<Item: Lapack>(
     columns: &[usize],
 ) -> DynArray<Item, 2> {
     let mut result = DynArray::<Item, 2>::from_shape([source.shape()[0], columns.len()]);
+    select_columns_by_global_into(source, source_positions, columns, &mut result);
+    result
+}
+
+fn select_columns_by_global_into<Item: Lapack>(
+    source: &DynArray<Item, 2>,
+    source_positions: &HashMap<usize, usize>,
+    columns: &[usize],
+    result: &mut DynArray<Item, 2>,
+) {
+    assert_eq!(result.shape(), [source.shape()[0], columns.len()]);
     for row in 0..source.shape()[0] {
         for (column, global) in columns.iter().enumerate() {
             result[[row, column]] = source[[row, source_positions[global]]];
         }
     }
-    result
 }
 
 /// Extract a block after `E_ID^-1 A E_ID^-T` from A[target,near].
@@ -931,12 +1075,17 @@ fn copy_matrix<Item: Lapack>(source: &DynArray<Item, 2>) -> DynArray<Item, 2> {
 
 fn transpose_copy<Item: Lapack>(source: &DynArray<Item, 2>) -> DynArray<Item, 2> {
     let mut result = DynArray::<Item, 2>::from_shape([source.shape()[1], source.shape()[0]]);
+    transpose_copy_into(source, &mut result);
+    result
+}
+
+fn transpose_copy_into<Item: Lapack>(source: &DynArray<Item, 2>, result: &mut DynArray<Item, 2>) {
+    assert_eq!(result.shape(), [source.shape()[1], source.shape()[0]]);
     for row in 0..source.shape()[0] {
         for column in 0..source.shape()[1] {
             result[[column, row]] = source[[row, column]];
         }
     }
-    result
 }
 
 #[cfg(test)]
@@ -1054,6 +1203,12 @@ mod tests {
                         method: pivot_method,
                         shift: 0.0,
                     },
+                    snapshot_tile_columns: None,
+                    maximum_batch_workspace_bytes: None,
+                    tile_scheduling_policy:
+                        crate::configuration::TileSchedulingPolicy::ParallelismFirst,
+                    reuse_worker_workspaces: true,
+                    rayon_threads_by_level: None,
                 },
                 MatrixSymmetry::General,
             )
