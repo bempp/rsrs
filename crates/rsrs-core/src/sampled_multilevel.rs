@@ -1453,6 +1453,19 @@ where
             if runtime_logging {
                 if let Some(level) = level_reports.last() {
                     let level_cycles = &cycle_reports[cycles_before..];
+                    let rank_stddev = if level_cycles.is_empty() {
+                        0.0
+                    } else {
+                        (level_cycles
+                            .iter()
+                            .map(|report| {
+                                let delta = report.skeleton_size as f64 - level.mean_rank;
+                                delta * delta
+                            })
+                            .sum::<f64>()
+                            / level_cycles.len() as f64)
+                            .sqrt()
+                    };
                     eprintln!(
                         "[rsrs][level] level={} boxes={} batches={} dofs={}->{}",
                         level.level,
@@ -1482,10 +1495,11 @@ where
                         level.maximum_sample_rows_used
                     );
                     eprintln!(
-                        "  ranks: {}..{} mean={:.2}; times: level={:.3}s total={:.3}s",
+                        "  ranks: {}..{} mean={:.2} std={:.2}; times: level={:.3}s total={:.3}s",
                         level.minimum_rank,
                         level.maximum_rank,
                         level.mean_rank,
+                        rank_stddev,
                         level.elapsed_seconds,
                         total_start.elapsed().as_secs_f64()
                     );
@@ -1498,14 +1512,15 @@ where
                     eprintln!("End level cycle. Summary:");
                     eprintln!("-------------------------");
                     eprintln!(
-                        "Elapsed time: {:.3} s; box count: {}; active DOFs: {} -> {}; ranks: {}..{} (mean {:.2})",
+                        "Elapsed time: {:.3} s; box count: {}; active DOFs: {} -> {}; ranks: {}..{} (mean {:.2}, std {:.2})",
                         level.elapsed_seconds,
                         level.boxes,
                         level.active_dofs_before,
                         level.active_dofs_after,
                         level.minimum_rank,
                         level.maximum_rank,
-                        level.mean_rank
+                        level.mean_rank,
+                        rank_stddev
                     );
                 }
             }
