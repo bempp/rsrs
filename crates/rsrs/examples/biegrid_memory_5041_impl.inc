@@ -394,6 +394,7 @@ fn run_memory(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_lru(
     path: &Path,
     workspace_path: &Path,

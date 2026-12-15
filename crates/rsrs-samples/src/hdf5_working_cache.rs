@@ -464,8 +464,12 @@ impl Hdf5WorkingStore {
                 .create_group(&format!("working/{}", family_name(family)))
                 .map_err(backend)?;
             let chunk = (
-                self.rows.min(30).max(1),
-                columns.len().min(self.block_columns).max(1),
+                self.rows.clamp(1, 30),
+                if columns.is_empty() || self.block_columns == 0 {
+                    1
+                } else {
+                    columns.len().min(self.block_columns)
+                },
             );
             group
                 .new_dataset::<f64>()

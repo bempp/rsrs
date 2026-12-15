@@ -2038,7 +2038,13 @@ fn effective_snapshot_column_limit<Item: rlst::RlstScalar>(
             .max(1)
     });
     match (options.snapshot_tile_columns, memory_limit) {
-        (Some(columns), Some(memory_columns)) => Some(columns.min(memory_columns).max(1)),
+        (Some(columns), Some(memory_columns)) => {
+            if columns == 0 || memory_columns == 0 {
+                Some(1)
+            } else {
+                Some(columns.min(memory_columns))
+            }
+        }
         (Some(columns), None) => Some(columns.max(1)),
         (None, Some(memory_columns)) => Some(memory_columns),
         (None, None) => None,

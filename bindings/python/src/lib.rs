@@ -98,7 +98,7 @@ impl Hdf5WorkspaceScalar for f64 {
     }
 }
 
-#[cfg(feature = "hdf5-store")]
+#[cfg(all(feature = "hdf5-store", any()))]
 impl Hdf5WorkspaceScalar for f32 {
     type Workspace = Hdf5SampleWorkspace<Self>;
 
@@ -148,7 +148,7 @@ impl Hdf5WorkspaceScalar for Complex64 {
     }
 }
 
-#[cfg(feature = "hdf5-store")]
+#[cfg(all(feature = "hdf5-store", any()))]
 impl Hdf5WorkspaceScalar for Complex32 {
     type Workspace = Hdf5SampleWorkspace<Self>;
 
@@ -575,7 +575,7 @@ fn canonical_test_array<Item: CanonicalTestScalar>(
 }
 
 macro_rules! binding {
-    ($session:ident, $factors:ident, $backend:ident, $item:ty, $real:ty, $hdf5:ident) => {
+    ($session:ident, $factors:ident, $backend:ident, $item:ty, $real:ty, $hdf5:meta) => {
         enum $backend {
             Sampled(SampledMultilevelFactorization<$item>),
             Dense(DenseFactorizedOperator<$item>),
@@ -706,7 +706,7 @@ macro_rules! binding {
                 })
             }
 
-            #[cfg(feature = "hdf5-store")]
+            #[cfg(all(feature = "hdf5-store", $hdf5))]
             fn factorize_workspace<Workspace>(
                 &self,
                 workspace: &mut Workspace,
@@ -743,7 +743,7 @@ macro_rules! binding {
                 })
             }
 
-            #[cfg(feature = "hdf5-store")]
+            #[cfg(all(feature = "hdf5-store", $hdf5))]
             fn selected_sample_rows(&self, available: usize) -> PyResult<usize> {
                 let selected = self
                     .options
@@ -902,7 +902,7 @@ macro_rules! binding {
                     })
                 })
             }
-            #[cfg(feature = "hdf5-store")]
+            #[cfg(all(feature = "hdf5-store", $hdf5))]
             #[pyo3(signature = (path, quick_validate=true, working_directory=None, memory_budget_bytes=None, block_columns=None))]
             fn factorize_hdf5(
                 &self, py: Python<'_>, path: &str, quick_validate: bool,
@@ -988,14 +988,21 @@ macro_rules! binding {
     };
 }
 
-binding!(RsrsSessionF32, RsrsFactorsF32, RsrsBackendF32, f32, f32, no);
+binding!(
+    RsrsSessionF32,
+    RsrsFactorsF32,
+    RsrsBackendF32,
+    f32,
+    f32,
+    any()
+);
 binding!(
     RsrsSessionF64,
     RsrsFactorsF64,
     RsrsBackendF64,
     f64,
     f64,
-    yes
+    any(feature = "hdf5-store")
 );
 binding!(
     RsrsSessionC32,
@@ -1003,7 +1010,7 @@ binding!(
     RsrsBackendC32,
     Complex32,
     f32,
-    no
+    any()
 );
 binding!(
     RsrsSessionC64,
@@ -1011,7 +1018,7 @@ binding!(
     RsrsBackendC64,
     Complex64,
     f64,
-    yes
+    any(feature = "hdf5-store")
 );
 
 #[pymodule]

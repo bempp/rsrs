@@ -30,6 +30,8 @@ fn working_family(family: SampleFamily) -> WorkingFamily {
     }
 }
 
+type GroupedColumns = BTreeMap<usize, Vec<(usize, usize, usize)>>;
+
 pub struct Hdf5SampleWorkspace<Item>
 where
     Hdf5WorkingStore: SketchBlockStore<Item>,
@@ -81,10 +83,7 @@ where
         self.adaptive = Some(configuration);
     }
 
-    fn grouped_columns(
-        &self,
-        global_columns: &[usize],
-    ) -> Result<BTreeMap<usize, Vec<(usize, usize, usize)>>, SampleError> {
+    fn grouped_columns(&self, global_columns: &[usize]) -> Result<GroupedColumns, SampleError> {
         let mut grouped = BTreeMap::<usize, Vec<(usize, usize, usize)>>::new();
         for (output, &global) in global_columns.iter().enumerate() {
             let local = self.active.local(global).ok_or_else(|| {
