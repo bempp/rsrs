@@ -16,17 +16,6 @@ default-members = [
 ]
 resolver = "2"
 
-[workspace.package]
-version = "0.1.0"
-edition = "2021"
-license = "BSD-3-Clause"
-authors = [
-    "Ignacia Fierro-Piccardo <ignaciapiccardo@gmail.com>",
-    "Timo Betcke <timo.betcke@gmail.com>",
-]
-homepage = "https://github.com/bempp/rsrs"
-repository = "https://github.com/bempp/rsrs"
-
 [workspace.dependencies]
 rlst = { git = "https://github.com/ignacia-fp/rlst.git", rev = "cf50fef82455e15417019fe0963ae3b3bae0dfdf" }
 
