@@ -125,6 +125,9 @@ pub struct FactorizationReport {
     pub required_sample_rows: usize,
     pub loading_seconds: f64,
     pub factorization_seconds: f64,
+    /// Time spent extracting the final active diagonal block.
+    #[serde(default)]
+    pub extraction_seconds: f64,
     #[serde(default)]
     pub resident_memory_before_loading_bytes: u64,
     #[serde(default)]

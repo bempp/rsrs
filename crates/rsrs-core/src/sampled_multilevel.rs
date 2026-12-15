@@ -637,6 +637,7 @@ where
             required_sample_rows,
             loading_seconds,
             factorization_seconds: total_start.elapsed().as_secs_f64(),
+            extraction_seconds: 0.0,
             resident_memory_before_loading_bytes: memory_before_loading.resident_bytes,
             resident_memory_after_loading_bytes: memory_after_loading.resident_bytes,
             resident_memory_after_factorization_bytes: memory_after_factorization.resident_bytes,
@@ -1352,22 +1353,40 @@ where
                 if runtime_logging {
                     let batch_cycles = &cycle_reports[cycle_reports_before..];
                     eprintln!(
-                        "[rsrs][batch] level={} batch={} boxes={} dofs={}->{} target={} near={} sketch={} residual={} samples={} id={:.3}s near={:.3}s lu={:.3}s batch_elapsed={:.3}s elapsed_total={:.3}s",
+                        "[rsrs][batch] level={} batch={} boxes={} dofs={}->{}",
                         planned_level.level,
                         batch_index,
                         completed_cycles,
                         active_batch_before,
-                        active_batch_after,
-                        batch_cycles.iter().map(|report| report.target_size).sum::<usize>(),
-                        batch_cycles.iter().map(|report| report.near_size).sum::<usize>(),
-                        batch_cycles.iter().map(|report| report.skeleton_size).sum::<usize>(),
-                        batch_cycles.iter().map(|report| report.redundant_size).sum::<usize>(),
-                        max_sample_rows,
+                        active_batch_after
+                    );
+                    eprintln!(
+                        "  sizes: target={} near={} sketch={} residual={} samples={}",
+                        batch_cycles
+                            .iter()
+                            .map(|report| report.target_size)
+                            .sum::<usize>(),
+                        batch_cycles
+                            .iter()
+                            .map(|report| report.near_size)
+                            .sum::<usize>(),
+                        batch_cycles
+                            .iter()
+                            .map(|report| report.skeleton_size)
+                            .sum::<usize>(),
+                        batch_cycles
+                            .iter()
+                            .map(|report| report.redundant_size)
+                            .sum::<usize>(),
+                        max_sample_rows
+                    );
+                    eprintln!(
+                        "  times: id={:.3}s near={:.3}s lu={:.3}s batch={:.3}s total={:.3}s",
                         id_seconds,
                         near_extraction_seconds,
                         lu_update_seconds,
                         batch_started.elapsed().as_secs_f64(),
-                        total_start.elapsed().as_secs_f64(),
+                        total_start.elapsed().as_secs_f64()
                     );
                 }
             }
@@ -1435,25 +1454,46 @@ where
                 if let Some(level) = level_reports.last() {
                     let level_cycles = &cycle_reports[cycles_before..];
                     eprintln!(
-                        "[rsrs][level] level={} boxes={} batches={} dofs={}->{} target={} near={} sketch={} residual={} samples={} ranks={}..{} mean_rank={:.2} seconds={:.3} elapsed_total={:.3} factor_bytes={} resident_bytes={} peak_bytes={}",
+                        "[rsrs][level] level={} boxes={} batches={} dofs={}->{}",
                         level.level,
                         level.boxes,
                         level.batches,
                         level.active_dofs_before,
-                        level.active_dofs_after,
-                        level_cycles.iter().map(|report| report.target_size).sum::<usize>(),
-                        level_cycles.iter().map(|report| report.near_size).sum::<usize>(),
-                        level_cycles.iter().map(|report| report.skeleton_size).sum::<usize>(),
-                        level_cycles.iter().map(|report| report.redundant_size).sum::<usize>(),
-                        level.maximum_sample_rows_used,
+                        level.active_dofs_after
+                    );
+                    eprintln!(
+                        "  sizes: target={} near={} sketch={} residual={} samples={}",
+                        level_cycles
+                            .iter()
+                            .map(|report| report.target_size)
+                            .sum::<usize>(),
+                        level_cycles
+                            .iter()
+                            .map(|report| report.near_size)
+                            .sum::<usize>(),
+                        level_cycles
+                            .iter()
+                            .map(|report| report.skeleton_size)
+                            .sum::<usize>(),
+                        level_cycles
+                            .iter()
+                            .map(|report| report.redundant_size)
+                            .sum::<usize>(),
+                        level.maximum_sample_rows_used
+                    );
+                    eprintln!(
+                        "  ranks: {}..{} mean={:.2}; times: level={:.3}s total={:.3}s",
                         level.minimum_rank,
                         level.maximum_rank,
                         level.mean_rank,
                         level.elapsed_seconds,
-                        total_start.elapsed().as_secs_f64(),
+                        total_start.elapsed().as_secs_f64()
+                    );
+                    eprintln!(
+                        "  memory: factors={}B resident={}B peak={}B",
                         level.retained_factor_bytes,
                         level.resident_memory_bytes,
-                        level.peak_resident_memory_bytes,
+                        level.peak_resident_memory_bytes
                     );
                     eprintln!("End level cycle. Summary:");
                     eprintln!("-------------------------");
@@ -1476,6 +1516,7 @@ where
             .enumerate()
             .filter_map(|(index, &is_active)| is_active.then_some(index))
             .collect::<Vec<_>>();
+        let extraction_started = Instant::now();
         if !active_indices.is_empty() {
             let state = workspace.snapshot(sample_rows, &active_indices)?;
             let blocks = extract_sampled_near_blocks_with_symmetry(
@@ -1507,6 +1548,14 @@ where
                     .map_err(|error| SampledCycleError::LinearAlgebra(error.to_string()))?,
                 )
                 .map_err(SampledCycleError::InvalidPlan)?,
+            );
+        }
+        let extraction_seconds = extraction_started.elapsed().as_secs_f64();
+        if runtime_logging {
+            eprintln!(
+                "Extraction time: {:.3} s ({:.3} ms)",
+                extraction_seconds,
+                extraction_seconds * 1.0e3
             );
         }
         workspace.release_resident()?;
@@ -1558,6 +1607,7 @@ where
             required_sample_rows: plan.required_sample_rows,
             loading_seconds: 0.0,
             factorization_seconds: total_start.elapsed().as_secs_f64(),
+            extraction_seconds,
             resident_memory_before_loading_bytes: memory_before_loading.resident_bytes,
             resident_memory_after_loading_bytes: memory_after_loading.resident_bytes,
             resident_memory_after_factorization_bytes: memory_after_factorization.resident_bytes,
