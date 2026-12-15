@@ -373,7 +373,7 @@ fn normal_at(spec: &GeneratorSpec, scalar_index: u64) -> f64 {
 #[inline]
 fn sparse_real_at(spec: &GeneratorSpec, scalar_index: u64) -> f64 {
     let occupancy = word(spec, scalar_index.wrapping_mul(2));
-    if occupancy % u64::from(spec.sparse_inverse_density) != 0 {
+    if !occupancy.is_multiple_of(u64::from(spec.sparse_inverse_density)) {
         return 0.0;
     }
     let sign = word(spec, scalar_index.wrapping_mul(2).wrapping_add(1));
@@ -427,7 +427,7 @@ fn sparse_real_entry(
 #[inline]
 fn sparse_complex_at(spec: &GeneratorSpec, scalar_index: u64) -> Complex<f64> {
     let occupancy = word(spec, scalar_index.wrapping_mul(2));
-    if occupancy % u64::from(spec.sparse_inverse_density) != 0 {
+    if !occupancy.is_multiple_of(u64::from(spec.sparse_inverse_density)) {
         return Complex::new(0.0, 0.0);
     }
     let phase = word(spec, scalar_index.wrapping_mul(2).wrapping_add(1)) & 3;

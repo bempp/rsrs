@@ -376,17 +376,14 @@ impl Default for IoConfiguration {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum CheckpointPolicy {
+    #[default]
     FullLevel,
-    DeltaChain { maximum_deltas: usize },
-}
-
-impl Default for CheckpointPolicy {
-    fn default() -> Self {
-        Self::FullLevel
-    }
+    DeltaChain {
+        maximum_deltas: usize,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

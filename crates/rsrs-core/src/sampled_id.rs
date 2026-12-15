@@ -769,6 +769,12 @@ where
     })
 }
 
+type ProjectionCandidateResult<Item, Real> = (
+    DynArray<Item, 2>,
+    Option<RegularizedLeastSquaresReport<Real>>,
+    Option<RegularizedLeastSquaresReport<Real>>,
+);
+
 #[allow(clippy::too_many_arguments)]
 fn projection_candidate<Item>(
     block: &SampleBlock<Item>,
@@ -779,14 +785,7 @@ fn projection_candidate<Item>(
     solver: RegularizedLeastSquaresMethod,
     regularization: Regularization<Item::Real>,
     workspace: &mut RegularizedLeastSquaresWorkspace<Item>,
-) -> Result<
-    (
-        DynArray<Item, 2>,
-        Option<RegularizedLeastSquaresReport<Item::Real>>,
-        Option<RegularizedLeastSquaresReport<Item::Real>>,
-    ),
-    SampleError,
->
+) -> Result<ProjectionCandidateResult<Item, Item::Real>, SampleError>
 where
     Item: MatrixId + Gemm + HermitianRankK,
     Item::Real: Into<Item>,

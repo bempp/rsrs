@@ -287,6 +287,7 @@ fn main() {
         maximum_batch_workspace_bytes: None,
         tile_scheduling_policy: rsrs_core::configuration::TileSchedulingPolicy::ParallelismFirst,
         reuse_worker_workspaces: true,
+        rayon_threads_by_level: None,
     };
     let rayon_threads = std::env::var("RAYON_NUM_THREADS")
         .ok()

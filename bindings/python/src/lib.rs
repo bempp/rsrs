@@ -1,3 +1,5 @@
+#![allow(clippy::useless_conversion)]
+
 #[cfg(feature = "hdf5-store")]
 use std::path::Path;
 use std::{mem, sync::OnceLock};
@@ -197,6 +199,7 @@ fn test_family(name: &str) -> PyResult<TestFamily> {
 /// Generate a canonical row block shared by Rust and Python sampling.
 #[pyfunction]
 #[pyo3(signature = (distribution, seed, family, row_offset, rows, columns, complex_output=false, sparse_inverse_density=8, generator_version=GENERATOR_VERSION))]
+#[allow(clippy::too_many_arguments, clippy::useless_conversion)]
 fn generate_test_rows<'py>(
     py: Python<'py>,
     distribution: &str,
@@ -234,7 +237,7 @@ fn generate_test_rows<'py>(
 /// entry point used by tree-independent block caches.
 #[pyfunction]
 #[pyo3(signature = (distribution, seed, family, row_indices, column_indices, matrix_columns, complex_output=false, sparse_inverse_density=8, generator_version=GENERATOR_VERSION))]
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::useless_conversion)]
 fn generate_test_entries<'py>(
     py: Python<'py>,
     distribution: &str,

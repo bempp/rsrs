@@ -2032,11 +2032,10 @@ fn effective_snapshot_column_limit<Item: rlst::RlstScalar>(
         .saturating_mul(std::mem::size_of::<Item>())
         .saturating_mul(families);
     let memory_limit = options.maximum_batch_workspace_bytes.map(|bytes| {
-        if bytes_per_column == 0 {
-            usize::MAX
-        } else {
-            (bytes / bytes_per_column).max(1)
-        }
+        bytes
+            .checked_div(bytes_per_column)
+            .unwrap_or(usize::MAX)
+            .max(1)
     });
     match (options.snapshot_tile_columns, memory_limit) {
         (Some(columns), Some(memory_columns)) => Some(columns.min(memory_columns).max(1)),

@@ -232,6 +232,7 @@ fn benchmark_nullification(matrix: &DynArray<c64, 2>, points: &[[f64; 3]], seed:
                     tile_scheduling_policy:
                         rsrs_core::configuration::TileSchedulingPolicy::ParallelismFirst,
                     reuse_worker_workspaces: true,
+                    rayon_threads_by_level: None,
                 },
                 1,
                 MatrixSymmetry::General,

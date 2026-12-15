@@ -224,6 +224,7 @@ fn options() -> SampledFactorizationOptions<Complex64> {
         maximum_batch_workspace_bytes: None,
         tile_scheduling_policy: rsrs_core::configuration::TileSchedulingPolicy::ParallelismFirst,
         reuse_worker_workspaces: true,
+        rayon_threads_by_level: None,
     }
 }
 
