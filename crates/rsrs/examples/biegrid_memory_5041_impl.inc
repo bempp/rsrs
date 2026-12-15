@@ -1,8 +1,8 @@
-//! Isolated memory benchmark for the 5,041-DOF BIEGrid case.
-//!
-//! `prepare` builds one deterministic sketch-only cache. `memory` and `lru`
-//! then factorize that exact cache in separate processes, allowing an external
-//! peak-RSS measurement to exclude dense operator construction.
+// Isolated memory benchmark for the 5,041-DOF BIEGrid case.
+//
+// `prepare` builds one deterministic sketch-only cache. `memory` and `lru`
+// then factorize that exact cache in separate processes, allowing an external
+// peak-RSS measurement to exclude dense operator construction.
 
 extern crate blas_src;
 extern crate lapack_src;

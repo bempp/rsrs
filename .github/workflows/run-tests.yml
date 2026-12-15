@@ -25,7 +25,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install system libraries
         run:
-          sudo apt-get install -y libopenblas-dev liblapack-dev libhdf5-dev pkg-config
+          sudo apt-get install -y libopenblas-dev liblapack-dev libhdf5-dev pkg-config clang libclang-dev
 
       - name: Run unit tests
         run: cargo test --workspace --exclude bempp-rsrs-python
@@ -60,7 +60,9 @@ jobs:
             libopenmpi-dev \
             libhdf5-dev \
             libopenblas-dev \
-            liblapack-dev
+            liblapack-dev \
+            clang \
+            libclang-dev
       - name: Run perturbed BIEGrid regression suite
         run: cargo test --release -p rsrs-core --test biegrid_dense -- --nocapture
 
