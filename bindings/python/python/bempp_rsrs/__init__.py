@@ -3,20 +3,171 @@
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import Any, Mapping
 
 import numpy as np
 
 from threadpoolctl import threadpool_limits
 
-from ._bempp_rsrs import (
-    RsrsFactorsC64 as _NativeRsrsFactorsC64,
-    RsrsFactorsF64 as _NativeRsrsFactorsF64,
-    RsrsSessionC64 as _NativeRsrsSessionC64,
-    RsrsSessionF64 as _NativeRsrsSessionF64,
-    generate_test_entries,
-    generate_test_rows,
-)
+try:
+    from ._bempp_rsrs import (
+        RsrsFactorsC32 as _NativeRsrsFactorsC32,
+        RsrsFactorsC64 as _NativeRsrsFactorsC64,
+        RsrsFactorsF32 as _NativeRsrsFactorsF32,
+        RsrsFactorsF64 as _NativeRsrsFactorsF64,
+        RsrsSessionC32 as _NativeRsrsSessionC32,
+        RsrsSessionC64 as _NativeRsrsSessionC64,
+        RsrsSessionF32 as _NativeRsrsSessionF32,
+        RsrsSessionF64 as _NativeRsrsSessionF64,
+        generate_test_entries,
+        generate_test_rows,
+    )
+except ImportError:  # source-tree tools can import the façade before building Rust
+    _NativeRsrsFactorsC32 = _NativeRsrsFactorsC64 = None
+    _NativeRsrsFactorsF32 = _NativeRsrsFactorsF64 = None
+    _NativeRsrsSessionC32 = _NativeRsrsSessionC64 = None
+    _NativeRsrsSessionF32 = _NativeRsrsSessionF64 = None
+
+    def generate_test_rows(*args: Any, **kwargs: Any):
+        raise ImportError("the native RSRS extension is not installed")
+
+    def generate_test_entries(*args: Any, **kwargs: Any):
+        raise ImportError("the native RSRS extension is not installed")
+
+
+try:
+    from ._bempp_rsrs import tetraleaf_fixed_rank_sample_rows
+except ImportError:
+    def tetraleaf_fixed_rank_sample_rows(*args: Any, **kwargs: Any):
+        raise ImportError("the native RSRS extension was not built with the tetraleaf feature")
+
+
+from .samples import SampleBundle, SampleConvention
+
+
+def _session_for(points: Any, options: Mapping[str, Any]):
+    points_array = np.asarray(points)
+    if points_array.ndim != 2 or points_array.shape[1] != 3:
+        raise ValueError("points must have shape (n, 3)")
+    dtype = np.dtype(options.get("dtype", np.float64))
+    native_options = dict(options)
+    native_options.pop("dtype", None)
+    # Planner selection is a Python-side concern.  The native session uses
+    # the Bempp-compatible planner unless the caller explicitly asks for the
+    # optional Tetraleaf preflight below; never pass this extension key to
+    # serde's RSRS configuration.
+    native_options.pop("planner_backend", None)
+    tree = native_options.get("tree")
+    if isinstance(tree, dict):
+        tree = dict(tree)
+        tree.pop("planner_backend", None)
+        tree.pop("backend", None)
+        native_options["tree"] = tree
+    if dtype == np.dtype(np.complex64):
+        session_type = RsrsSessionC32
+    elif dtype == np.dtype(np.complex128):
+        session_type = RsrsSessionC64
+    elif dtype == np.dtype(np.float32):
+        session_type = RsrsSessionF32
+    else:
+        session_type = RsrsSessionF64
+    return session_type(points_array, json.dumps(native_options))
+
+
+def required_sample_rows(points: Any, options: Mapping[str, Any]) -> int:
+    """Return the native octree plan's required sample-row count."""
+    tree_options = options.get("tree", {})
+    if not isinstance(tree_options, Mapping):
+        tree_options = {}
+    planner = str(options.get("planner_backend", tree_options.get("planner_backend", "bempp"))).lower()
+    if planner in {"tetraleaf", "tetra", "tetraleaf_octree"}:
+        return int(sample_plan(points, options)["required_rows"])
+    return int(_session_for(points, options).required_sample_rows)
+
+
+def sample_plan(
+    points: Any,
+    options: Mapping[str, Any],
+    *,
+    requested_rows: int | None = None,
+) -> dict[str, Any]:
+    """Describe the native RSRS sample budget before loading any samples.
+
+    Fixed-rank plans have a deterministic minimum row count.  Tolerance-ranked
+    plans deliberately retain the user's requested prefix and let the native
+    factorization report a deficit, because the eventual ranks are data
+    dependent.  This function makes that distinction explicit for experiment
+    planners without duplicating the octree scheduling logic in Python.
+    """
+    tree_options = options.get("tree", {})
+    if not isinstance(tree_options, Mapping):
+        tree_options = {}
+    planner = str(options.get("planner_backend", tree_options.get("planner_backend", "bempp"))).lower()
+    rank = dict(options.get("rank", {}))
+    rank_type = str(rank.get("type", "tolerance")).lower()
+    if planner in {"tetraleaf", "tetra", "tetraleaf_octree"}:
+        if rank_type != "fixed":
+            raise ValueError("the Tetraleaf planner currently supports fixed-rank preflight only")
+        tree = dict(tree_options)
+        maximum_level = int(tree.get("maximum_level", tree.get("maximum_depth", tree.get("max_tree_depth", 16))))
+        # Tetraleaf's ``max_fine_keys`` controls topology refinement, not the
+        # RSRS leaf size.  Defaulting to the point count preserves every input
+        # point while allowing callers to choose a stricter topology budget.
+        max_fine_keys = int(tree.get("max_fine_keys", np.asarray(points).shape[0]))
+        minimum_level = int(tree.get("minimum_level", 1))
+        required = int(tetraleaf_fixed_rank_sample_rows(
+            np.asarray(points, dtype=np.float64), maximum_level, max_fine_keys,
+            minimum_level, int(rank.get("value", rank.get("rank", 0))),
+            int(options.get("sampling", {}).get("oversampling", 8)),
+            int(options.get("sampling", {}).get("minimum_rows", 0)),
+        ))
+        dimension = int(np.asarray(points).shape[0])
+    else:
+        session = _session_for(points, options)
+        required = int(session.required_sample_rows)
+        dimension = int(session.dimension)
+    fixed_rank = rank_type == "fixed"
+    requested = None if requested_rows is None else int(requested_rows)
+    if requested is not None and requested < 0:
+        raise ValueError("requested_rows must be non-negative")
+    if fixed_rank:
+        feasible = requested is None or requested >= required
+        decision = "sufficient" if feasible else "insufficient"
+    else:
+        feasible = None
+        decision = "runtime_check"
+    return {
+        "dimension": dimension,
+        "rank_mode": "fixed" if fixed_rank else "tolerance",
+        "required_rows": required,
+        "requested_rows": requested,
+        "feasible_without_factorization": feasible,
+        "decision": decision,
+    }
+
+
+def factorize(
+    points: Any,
+    samples: SampleBundle,
+    options: Mapping[str, Any],
+    *,
+    blas_threads: int = 1,
+) -> _Factors:
+    """Factorize a precomputed sample bundle without a Python callback.
+
+    This is the preferred Python entry point.  It performs planning and the
+    exact native factorization once; insufficient samples are reported by the
+    Rust binding and are never generated implicitly.
+    """
+    options_with_dtype = dict(options)
+    if "dtype" not in options_with_dtype:
+        options_with_dtype["dtype"] = np.asarray(samples.y_test).dtype
+    from .session import RsrsSession
+
+    dtype = np.dtype(options_with_dtype["dtype"])
+    session = RsrsSession(points, options_with_dtype, dtype=dtype)
+    with threadpool_limits(limits=max(1, int(blas_threads)), user_api="blas"):
+        return session.factorize(samples)
 
 
 class _Factors:
@@ -69,6 +220,16 @@ class _Factors:
 
     def inverse_transpose_matvec(self, values: Any, **kwargs: Any) -> Any:
         kwargs["transpose"] = True
+        kwargs["inverse"] = True
+        return self.matvec(values, **kwargs)
+
+    def inverse_adjoint_matmat(self, values: Any, **kwargs: Any) -> Any:
+        kwargs["adjoint"] = True
+        kwargs["inverse"] = True
+        return self.matmat(values, **kwargs)
+
+    def inverse_adjoint_matvec(self, values: Any, **kwargs: Any) -> Any:
+        kwargs["adjoint"] = True
         kwargs["inverse"] = True
         return self.matvec(values, **kwargs)
 
@@ -125,6 +286,14 @@ class RsrsFactorsC64(_Factors):
     pass
 
 
+class RsrsFactorsF32(_Factors):
+    pass
+
+
+class RsrsFactorsC32(_Factors):
+    pass
+
+
 class _Session:
     _native_type: type
     _factors_type: type[_Factors]
@@ -149,6 +318,16 @@ class _Session:
             native = self._native.factorize(*args, **kwargs)
         return self._factors_type(native, self._blas_threads, self._dtype)
 
+    def factorize_bundle(self, samples: SampleBundle) -> _Factors:
+        """Factorize one validated :class:`SampleBundle` in this session."""
+        samples.validate(dimension=self.dimension)
+        return self.factorize(
+            np.asarray(samples.y_test, dtype=self._dtype),
+            np.asarray(samples.y_sketch, dtype=self._dtype),
+            None if samples.z_test is None else np.asarray(samples.z_test, dtype=self._dtype),
+            None if samples.z_sketch is None else np.asarray(samples.z_sketch, dtype=self._dtype),
+        )
+
     def factorize_sketches(self, *args: Any, **kwargs: Any) -> _Factors:
         with threadpool_limits(limits=self._blas_threads, user_api="blas"):
             native = self._native.factorize_sketches(*args, **kwargs)
@@ -160,6 +339,12 @@ class _Session:
         return self._factors_type(native, self._blas_threads, self._dtype)
 
     def factorize_hdf5(self, *args: Any, **kwargs: Any) -> _Factors:
+        if self._dtype in (np.dtype(np.float32), np.dtype(np.complex64)):
+            raise TypeError(
+                "HDF5 working-cache factorization currently supports only "
+                "float64 and complex128 caches; use in-memory samples for "
+                "float32/complex64"
+            )
         with threadpool_limits(limits=self._blas_threads, user_api="blas"):
             native = self._native.factorize_hdf5(*args, **kwargs)
         return self._factors_type(native, self._blas_threads, self._dtype)
@@ -174,6 +359,15 @@ class RsrsSessionF64(_Session):
         self._dtype = np.dtype(np.float64)
 
 
+class RsrsSessionF32(_Session):
+    _native_type = _NativeRsrsSessionF32
+    _factors_type = RsrsFactorsF32
+
+    def __init__(self, points: Any, options_json: str):
+        super().__init__(points, options_json)
+        self._dtype = np.dtype(np.float32)
+
+
 class RsrsSessionC64(_Session):
     _native_type = _NativeRsrsSessionC64
     _factors_type = RsrsFactorsC64
@@ -183,11 +377,44 @@ class RsrsSessionC64(_Session):
         self._dtype = np.dtype(np.complex128)
 
 
+class RsrsSessionC32(_Session):
+    _native_type = _NativeRsrsSessionC32
+    _factors_type = RsrsFactorsC32
+
+    def __init__(self, points: Any, options_json: str):
+        super().__init__(points, options_json)
+        self._dtype = np.dtype(np.complex64)
+
+
 __all__ = [
+    "SampleBundle",
+    "factorize",
+    "required_sample_rows",
+    "sample_plan",
     "RsrsSessionF64",
+    "RsrsSessionF32",
     "RsrsSessionC64",
+    "RsrsSessionC32",
+    "RsrsFactorsF32",
     "RsrsFactorsF64",
+    "RsrsFactorsC32",
     "RsrsFactorsC64",
     "generate_test_rows",
     "generate_test_entries",
+    "tetraleaf_fixed_rank_sample_rows",
+]
+
+# Stable façade restored from the earlier Python sample-interface branch.  The
+# low-level classes above remain exported for compatibility and diagnostics.
+from .config import RsrsOptions  # noqa: E402
+from .factors import RsrsFactors, RsrsLinearOperator  # noqa: E402
+from .session import InsufficientSamplesError, NeedsSamples, RsrsSession  # noqa: E402
+
+__all__ += [
+    "InsufficientSamplesError",
+    "NeedsSamples",
+    "RsrsFactors",
+    "RsrsLinearOperator",
+    "RsrsOptions",
+    "RsrsSession",
 ]

@@ -30,5 +30,13 @@ repository = "https://github.com/bempp/rsrs"
 [workspace.dependencies]
 rlst = { git = "https://github.com/ignacia-fp/rlst.git", rev = "cf50fef82455e15417019fe0963ae3b3bae0dfdf" }
 
+# Keep transitive crates that request the crates.io RLST package on the same
+# refactored fork used by this workspace. This avoids duplicate rlst/rlst-
+# proc-macro packages with identical versions but different sources, which
+# Cargo cannot vendor into a single offline source tree.
+[patch.crates-io]
+rlst = { git = "https://github.com/ignacia-fp/rlst.git", rev = "cf50fef82455e15417019fe0963ae3b3bae0dfdf" }
+rlst-proc-macro = { git = "https://github.com/ignacia-fp/rlst.git", rev = "cf50fef82455e15417019fe0963ae3b3bae0dfdf" }
+
 [profile.release]
 debug = 1

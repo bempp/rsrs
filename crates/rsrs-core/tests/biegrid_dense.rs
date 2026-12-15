@@ -230,20 +230,43 @@ fn perturbed_biegrid_four_scalar_structures() {
 
 fn perturbed_biegrid_four_scalar_structures_inner() {
     let fixture = fixture();
-    run(&fixture.real_symmetric, &fixture.points, "real-symmetric");
-    run(
-        &fixture.real_nonsymmetric,
-        &fixture.points,
-        "real-nonsymmetric",
-    );
-    run(
-        &fixture.complex_symmetric,
-        &fixture.points,
-        "complex-symmetric",
-    );
-    run(
-        &fixture.complex_nonsymmetric,
-        &fixture.points,
-        "complex-nonsymmetric",
-    );
+    // Allow one structure at a time when diagnosing backend-specific BLAS
+    // failures; the default still runs the complete four-case regression.
+    match std::env::var("RSRS_BIEGRID_VARIANT").as_deref() {
+        Ok("real-symmetric") => run(&fixture.real_symmetric, &fixture.points, "real-symmetric"),
+        Ok("real-nonsymmetric") => run(
+            &fixture.real_nonsymmetric,
+            &fixture.points,
+            "real-nonsymmetric",
+        ),
+        Ok("complex-symmetric") => run(
+            &fixture.complex_symmetric,
+            &fixture.points,
+            "complex-symmetric",
+        ),
+        Ok("complex-nonsymmetric") => run(
+            &fixture.complex_nonsymmetric,
+            &fixture.points,
+            "complex-nonsymmetric",
+        ),
+        Ok(other) => panic!("unknown RSRS_BIEGRID_VARIANT={other:?}"),
+        _ => {
+            run(&fixture.real_symmetric, &fixture.points, "real-symmetric");
+            run(
+                &fixture.real_nonsymmetric,
+                &fixture.points,
+                "real-nonsymmetric",
+            );
+            run(
+                &fixture.complex_symmetric,
+                &fixture.points,
+                "complex-symmetric",
+            );
+            run(
+                &fixture.complex_nonsymmetric,
+                &fixture.points,
+                "complex-nonsymmetric",
+            );
+        }
+    }
 }

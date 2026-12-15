@@ -7,6 +7,7 @@ publish = false
 [features]
 default = []
 hdf5-store = ["rsrs-samples/hdf5-store", "dep:rsrs"]
+tetraleaf = ["rsrs-octree/tetraleaf", "dep:tetraleaf-octree"]
 
 [lib]
 name = "_bempp_rsrs"
@@ -24,3 +25,16 @@ rsrs-samples = { path = "../../crates/rsrs-samples" }
 rsrs = { path = "../../crates/rsrs", features = ["hdf5-store"], optional = true }
 serde_json = "1"
 bempp-octree = { git = "https://github.com/bempp/octree.git" }
+tetraleaf-octree = { git = "https://github.com/tetracl/tetraleaf.git", rev = "65167b000cc6ebc51ee840b504cfeb725066541b", optional = true }
+
+# The Python extension is a cdylib, so the BLAS/LAPACK backend must be a
+# normal dependency here (dev-dependencies in the algorithm crates are not
+# linked when the extension is built).
+[target.'cfg(target_os = "macos")'.dependencies]
+blas-src = { version = "0.14", features = ["accelerate"] }
+lapack-src = { version = "0.13", features = ["accelerate"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+blas-src = { version = "0.14", features = ["openblas"] }
+lapack-src = { version = "0.13", features = ["openblas"] }
+openblas-src = { version = "0.10", features = ["system"] }

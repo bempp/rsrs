@@ -4,7 +4,7 @@ use std::{mem, sync::OnceLock};
 
 use bempp_octree::{Octree, Point};
 use mpi::{environment::Threading, topology::SimpleCommunicator};
-use num_complex::Complex64;
+use num_complex::{Complex32, Complex64};
 use numpy::{ndarray::Array2, IntoPyArray, PyArray2, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::{
     exceptions::{PyRuntimeError, PyValueError},
@@ -18,6 +18,8 @@ use rsrs_core::configuration::AdaptiveWorkspaceConfiguration;
 use rsrs_core::dense_multilevel::{dense_levels_from_plan, DenseMultilevelFactorization};
 #[cfg(feature = "hdf5-store")]
 use rsrs_core::sample_workspace::MutableSampleWorkspace;
+#[cfg(feature = "tetraleaf")]
+use rsrs_core::scheduling::{BatchingStrategy, FixedRankSamplingMode};
 use rsrs_core::{
     configuration::{
         IdAlgorithm, LeastSquaresAlgorithm, NullSpaceAlgorithm, RankSelection, RsrsConfiguration,
@@ -33,6 +35,8 @@ use rsrs_core::{
     },
     scheduling::FactorizationPlan,
 };
+#[cfg(feature = "tetraleaf")]
+use rsrs_octree::tetraleaf::fixed_rank_plan_from_tetraleaf_with_budget_options;
 use rsrs_octree::{
     fixed_rank_plan_from_octree_with_budget_options, tolerance_plan_from_octree_with_options,
 };
@@ -42,6 +46,8 @@ use rsrs_samples::{
     generate_complex, generate_complex_indexed, generate_real, generate_real_indexed,
     GeneratorSpec, TestDistribution, TestFamily, GENERATOR_VERSION,
 };
+#[cfg(feature = "tetraleaf")]
+use tetraleaf_octree::{morton, octree::OctreeOptions, PhysicalBox};
 
 static MPI_INITIALIZED: OnceLock<Result<(), String>> = OnceLock::new();
 
@@ -91,7 +97,57 @@ impl Hdf5WorkspaceScalar for f64 {
 }
 
 #[cfg(feature = "hdf5-store")]
+impl Hdf5WorkspaceScalar for f32 {
+    type Workspace = Hdf5SampleWorkspace<Self>;
+
+    fn create_workspace(
+        raw: &Path,
+        workspace: &Path,
+        rows: usize,
+        block_columns: usize,
+        budget_bytes: usize,
+    ) -> Result<Self::Workspace, String> {
+        Hdf5SampleWorkspace::create_real(raw, workspace, rows, block_columns, budget_bytes)
+            .map_err(|error| error.to_string())
+    }
+
+    fn configure_adaptive(
+        workspace: &mut Self::Workspace,
+        configuration: Option<AdaptiveWorkspaceConfiguration>,
+    ) {
+        if let Some(configuration) = configuration {
+            workspace.configure_adaptive_memory(configuration);
+        }
+    }
+}
+
+#[cfg(feature = "hdf5-store")]
 impl Hdf5WorkspaceScalar for Complex64 {
+    type Workspace = Hdf5SampleWorkspace<Self>;
+
+    fn create_workspace(
+        raw: &Path,
+        workspace: &Path,
+        rows: usize,
+        block_columns: usize,
+        budget_bytes: usize,
+    ) -> Result<Self::Workspace, String> {
+        Hdf5SampleWorkspace::create_complex(raw, workspace, rows, block_columns, budget_bytes)
+            .map_err(|error| error.to_string())
+    }
+
+    fn configure_adaptive(
+        workspace: &mut Self::Workspace,
+        configuration: Option<AdaptiveWorkspaceConfiguration>,
+    ) {
+        if let Some(configuration) = configuration {
+            workspace.configure_adaptive_memory(configuration);
+        }
+    }
+}
+
+#[cfg(feature = "hdf5-store")]
+impl Hdf5WorkspaceScalar for Complex32 {
     type Workspace = Hdf5SampleWorkspace<Self>;
 
     fn create_workspace(
@@ -248,7 +304,32 @@ fn plan(
     if coordinates.shape().len() != 2 || coordinates.shape()[1] != 3 {
         return Err(PyRuntimeError::new_err("points must have shape (n, 3)"));
     }
-    let octree_points = coordinates
+    // bempp-octree uses Morton parents and assumes a non-degenerate 3-D
+    // bounding box.  BIEGrid and many surface discretizations are planar,
+    // so a constant third coordinate would otherwise make the root key its
+    // own parent and trigger the octree's level-zero assertion.  Add a tiny,
+    // deterministic spread only to the planning copy; all sample/operator
+    // coordinates and their ordering remain unchanged.
+    let mut planning_coordinates = coordinates.to_owned();
+    for axis in 0..3 {
+        let min = planning_coordinates
+            .column(axis)
+            .iter()
+            .copied()
+            .fold(f64::INFINITY, f64::min);
+        let max = planning_coordinates
+            .column(axis)
+            .iter()
+            .copied()
+            .fold(f64::NEG_INFINITY, f64::max);
+        if (max - min).abs() <= f64::EPSILON * max.abs().max(1.0) {
+            let scale = 1.0e-12 * (max.abs().max(1.0));
+            for (index, value) in planning_coordinates.column_mut(axis).iter_mut().enumerate() {
+                *value += scale * ((index & 1) as f64);
+            }
+        }
+    }
+    let octree_points = planning_coordinates
         .outer_iter()
         .enumerate()
         .map(|(index, row)| Point::new([row[0], row[1], row[2]], index))
@@ -280,13 +361,69 @@ fn plan(
     })
 }
 
-fn id_method(options: &RsrsConfiguration) -> IdMethod<f64> {
-    match options.id_algorithm {
-        IdAlgorithm::Rrqr => IdMethod::Rrqr,
-        IdAlgorithm::Srrqr => IdMethod::Srrqr {
-            coefficient_bound: options.srrqr_coefficient_bound,
-        },
+#[cfg(feature = "tetraleaf")]
+#[pyfunction]
+#[pyo3(signature = (points, maximum_level, max_fine_keys, minimum_level, rank, oversampling=8, minimum_rows=0))]
+fn tetraleaf_fixed_rank_sample_rows(
+    points: PyReadonlyArray2<'_, f64>,
+    maximum_level: usize,
+    max_fine_keys: usize,
+    minimum_level: usize,
+    rank: usize,
+    oversampling: usize,
+    minimum_rows: usize,
+) -> PyResult<usize> {
+    let coordinates = points.as_array();
+    if coordinates.shape().len() != 2 || coordinates.shape()[1] != 3 {
+        return Err(PyValueError::new_err("points must have shape (n, 3)"));
     }
+    if coordinates.shape()[0] == 0 {
+        return Err(PyValueError::new_err("points must not be empty"));
+    }
+    let mut bounds = [
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    ];
+    for row in coordinates.outer_iter() {
+        for axis in 0..3 {
+            bounds[axis] = bounds[axis].min(row[axis]);
+            bounds[axis + 3] = bounds[axis + 3].max(row[axis]);
+        }
+    }
+    for axis in 0..3 {
+        if bounds[axis + 3] <= bounds[axis] {
+            bounds[axis + 3] = bounds[axis] + 1.0e-12 * bounds[axis].abs().max(1.0);
+        }
+    }
+    let domain = PhysicalBox::new(bounds);
+    let fine_keys = coordinates
+        .outer_iter()
+        .map(|row| morton::from_physical_point([row[0], row[1], row[2]], &domain, maximum_level))
+        .collect::<Vec<_>>();
+    let communicator = SimpleCommunicator::self_comm();
+    let tree = tetraleaf_octree::Octree::new(
+        &fine_keys,
+        OctreeOptions::new()
+            .with_max_level(maximum_level)
+            .with_max_fine_keys(max_fine_keys),
+        &communicator,
+    );
+    let plan = fixed_rank_plan_from_tetraleaf_with_budget_options(
+        &tree,
+        &fine_keys,
+        minimum_level,
+        rank,
+        oversampling,
+        minimum_rows,
+        FixedRankSamplingMode::PerLevel,
+        BatchingStrategy::ConservativeDisjointNearFields,
+    )
+    .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+    Ok(plan.required_sample_rows)
 }
 
 fn least_squares(algorithm: LeastSquaresAlgorithm) -> RegularizedLeastSquaresMethod {
@@ -355,6 +492,24 @@ impl CanonicalTestScalar for f64 {
     }
 }
 
+impl CanonicalTestScalar for f32 {
+    fn generate_tests(
+        seed: u64,
+        family: TestFamily,
+        rows: usize,
+        columns: usize,
+    ) -> Result<Vec<Self>, String> {
+        generate_real(
+            &GeneratorSpec::new(seed, family, TestDistribution::Gaussian),
+            0,
+            rows,
+            columns,
+        )
+        .map(|values| values.into_iter().map(|value| value as f32).collect())
+        .map_err(|error| error.to_string())
+    }
+}
+
 impl CanonicalTestScalar for Complex64 {
     fn generate_tests(
         seed: u64,
@@ -368,6 +523,29 @@ impl CanonicalTestScalar for Complex64 {
             rows,
             columns,
         )
+        .map_err(|error| error.to_string())
+    }
+}
+
+impl CanonicalTestScalar for Complex32 {
+    fn generate_tests(
+        seed: u64,
+        family: TestFamily,
+        rows: usize,
+        columns: usize,
+    ) -> Result<Vec<Self>, String> {
+        generate_complex(
+            &GeneratorSpec::new(seed, family, TestDistribution::CircularComplexGaussian),
+            0,
+            rows,
+            columns,
+        )
+        .map(|values| {
+            values
+                .into_iter()
+                .map(|value| Complex32::new(value.re as f32, value.im as f32))
+                .collect()
+        })
         .map_err(|error| error.to_string())
     }
 }
@@ -394,7 +572,7 @@ fn canonical_test_array<Item: CanonicalTestScalar>(
 }
 
 macro_rules! binding {
-    ($session:ident, $factors:ident, $backend:ident, $item:ty, $real:ty) => {
+    ($session:ident, $factors:ident, $backend:ident, $item:ty, $real:ty, $hdf5:ident) => {
         enum $backend {
             Sampled(SampledMultilevelFactorization<$item>),
             Dense(DenseFactorizedOperator<$item>),
@@ -431,6 +609,15 @@ macro_rules! binding {
         }
 
         impl $session {
+            fn id_method(&self) -> IdMethod<$real> {
+                match self.options.id_algorithm {
+                    IdAlgorithm::Rrqr => IdMethod::Rrqr,
+                    IdAlgorithm::Srrqr => IdMethod::Srrqr {
+                        coefficient_bound: self.options.srrqr_coefficient_bound as $real,
+                    },
+                }
+            }
+
             fn factorization_options(&self) -> SampledFactorizationOptions<$item> {
                 let regularization =
                     |configuration: &rsrs_core::configuration::RegularizationConfiguration| {
@@ -493,12 +680,16 @@ macro_rules! binding {
                 let rows = block.rows();
                 let provider = OwnedSampleProvider::new(block, z_mode)
                     .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+                let mut plan = self.plan.clone();
+                if !self.options.sampling.fail_if_insufficient {
+                    plan.required_sample_rows = 0;
+                }
                 let (factors, report) =
                     SampledMultilevelFactorization::factorize_planned_with_report_and_options(
                         &provider,
                         rows,
-                        &self.plan,
-                        id_method(&self.options),
+                        &plan,
+                        self.id_method(),
                         self.factorization_options(),
                         self.options.threads.rayon_threads,
                         self.options.symmetry,
@@ -521,12 +712,21 @@ macro_rules! binding {
             where
                 Workspace: MutableSampleWorkspace<$item>,
             {
+                // The normal mode enforces the planner's strict minimum.  A
+                // temporary historical-budget comparison may deliberately
+                // provide a smaller prefix; in that mode let the factorizer
+                // run and expose the numerical consequences instead of
+                // rejecting the prefix during preflight.
+                let mut plan = self.plan.clone();
+                if !self.options.sampling.fail_if_insufficient {
+                    plan.required_sample_rows = 0;
+                }
                 let (factors, report) = SampledMultilevelFactorization::
                     factorize_planned_workspace_with_report_and_options(
                         workspace,
                         rows,
-                        &self.plan,
-                        id_method(&self.options),
+                        &plan,
+                        self.id_method(),
                         self.factorization_options(),
                         self.options.threads.rayon_threads,
                         self.options.symmetry,
@@ -547,7 +747,9 @@ macro_rules! binding {
                     .sampling
                     .rows
                     .unwrap_or(self.plan.required_sample_rows);
-                if selected < self.plan.required_sample_rows {
+                if self.options.sampling.fail_if_insufficient
+                    && selected < self.plan.required_sample_rows
+                {
                     return Err(PyRuntimeError::new_err(format!(
                         "configured sample prefix {selected} is smaller than the required {} rows",
                         self.plan.required_sample_rows
@@ -676,7 +878,7 @@ macro_rules! binding {
                     let (dense, transformed) = DenseMultilevelFactorization::factorize(
                         &matrix,
                         &levels,
-                        id_method(&self.options),
+                        self.id_method(),
                     )
                     .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
                     let cycles = dense.cycles().len();
@@ -697,25 +899,11 @@ macro_rules! binding {
                     })
                 })
             }
-
-            /// Open a normalized sketch-only HDF5 cache directly in Rust.
-            /// Only the configured/required prefix is loaded; no NumPy copy of
-            /// the cache is created in the Python process.
             #[cfg(feature = "hdf5-store")]
-            #[pyo3(signature = (
-                path,
-                quick_validate=true,
-                working_directory=None,
-                memory_budget_bytes=None,
-                block_columns=None
-            ))]
+            #[pyo3(signature = (path, quick_validate=true, working_directory=None, memory_budget_bytes=None, block_columns=None))]
             fn factorize_hdf5(
-                &self,
-                py: Python<'_>,
-                path: &str,
-                quick_validate: bool,
-                working_directory: Option<&str>,
-                memory_budget_bytes: Option<usize>,
+                &self, py: Python<'_>, path: &str, quick_validate: bool,
+                working_directory: Option<&str>, memory_budget_bytes: Option<usize>,
                 block_columns: Option<usize>,
             ) -> PyResult<$factors> {
                 let cache = Hdf5SketchCache::open(path)
@@ -723,62 +911,36 @@ macro_rules! binding {
                 if cache.metadata().operator_dimension != self.plan.dimension {
                     return Err(PyRuntimeError::new_err(format!(
                         "cache dimension {} differs from session dimension {}",
-                        cache.metadata().operator_dimension,
-                        self.plan.dimension
+                        cache.metadata().operator_dimension, self.plan.dimension
                     )));
                 }
                 if quick_validate {
-                    cache
-                        .validate_quick()
-                        .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+                    cache.validate_quick().map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
                 }
                 let rows = self.selected_sample_rows(cache.committed_rows())?;
                 drop(cache);
-                let memory_budget_bytes = memory_budget_bytes
-                    .unwrap_or(self.options.sampling.workspace_memory_bytes);
-                let block_columns =
-                    block_columns.unwrap_or(self.options.sampling.workspace_block_columns);
+                let memory_budget_bytes = memory_budget_bytes.unwrap_or(self.options.sampling.workspace_memory_bytes);
+                let block_columns = block_columns.unwrap_or(self.options.sampling.workspace_block_columns);
                 if memory_budget_bytes == 0 || block_columns == 0 {
-                    return Err(PyValueError::new_err(
-                        "memory_budget_bytes and block_columns must be positive",
-                    ));
+                    return Err(PyValueError::new_err("memory_budget_bytes and block_columns must be positive"));
                 }
                 let raw_path = std::path::PathBuf::from(path);
                 let cleanup_workspace = working_directory.is_none();
-                let workspace_path = working_directory.map(std::path::PathBuf::from).unwrap_or_else(
-                    || {
-                        let nonce = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_nanos();
-                        std::env::temp_dir().join(format!(
-                            "rsrs-working-{}-{nonce}",
-                            std::process::id()
-                        ))
-                    },
-                );
+                let workspace_path = working_directory.map(std::path::PathBuf::from).unwrap_or_else(|| {
+                    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+                    std::env::temp_dir().join(format!("rsrs-working-{}-{nonce}", std::process::id()))
+                });
                 py.allow_threads(move || {
                     let mut workspace = <$item as Hdf5WorkspaceScalar>::create_workspace(
-                        &raw_path,
-                        &workspace_path,
-                        rows,
-                        block_columns,
-                        memory_budget_bytes,
-                    )
-                    .map_err(PyRuntimeError::new_err)?;
-                    <$item as Hdf5WorkspaceScalar>::configure_adaptive(
-                        &mut workspace,
-                        self.options.sampling.adaptive_workspace.clone(),
-                    );
+                        &raw_path, &workspace_path, rows, block_columns, memory_budget_bytes,
+                    ).map_err(PyRuntimeError::new_err)?;
+                    <$item as Hdf5WorkspaceScalar>::configure_adaptive(&mut workspace, self.options.sampling.adaptive_workspace.clone());
                     let result = self.factorize_workspace(&mut workspace, rows);
                     drop(workspace);
                     if result.is_ok() && cleanup_workspace {
-                        std::fs::remove_dir_all(&workspace_path).map_err(|error| {
-                            PyRuntimeError::new_err(format!(
-                                "factorization succeeded but temporary sample workspace {} could not be removed: {error}",
-                                workspace_path.display()
-                            ))
-                        })?;
+                        std::fs::remove_dir_all(&workspace_path).map_err(|error| PyRuntimeError::new_err(format!(
+                            "factorization succeeded but temporary sample workspace {} could not be removed: {error}", workspace_path.display()
+                        )))?;
                     }
                     result
                 })
@@ -823,22 +985,45 @@ macro_rules! binding {
     };
 }
 
-binding!(RsrsSessionF64, RsrsFactorsF64, RsrsBackendF64, f64, f64);
+binding!(RsrsSessionF32, RsrsFactorsF32, RsrsBackendF32, f32, f32, no);
+binding!(
+    RsrsSessionF64,
+    RsrsFactorsF64,
+    RsrsBackendF64,
+    f64,
+    f64,
+    yes
+);
+binding!(
+    RsrsSessionC32,
+    RsrsFactorsC32,
+    RsrsBackendC32,
+    Complex32,
+    f32,
+    no
+);
 binding!(
     RsrsSessionC64,
     RsrsFactorsC64,
     RsrsBackendC64,
     Complex64,
-    f64
+    f64,
+    yes
 );
 
 #[pymodule]
 fn _bempp_rsrs(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(generate_test_rows, module)?)?;
     module.add_function(wrap_pyfunction!(generate_test_entries, module)?)?;
+    #[cfg(feature = "tetraleaf")]
+    module.add_function(wrap_pyfunction!(tetraleaf_fixed_rank_sample_rows, module)?)?;
     module.add_class::<RsrsSessionF64>()?;
+    module.add_class::<RsrsSessionF32>()?;
+    module.add_class::<RsrsSessionC32>()?;
     module.add_class::<RsrsSessionC64>()?;
+    module.add_class::<RsrsFactorsF32>()?;
     module.add_class::<RsrsFactorsF64>()?;
+    module.add_class::<RsrsFactorsC32>()?;
     module.add_class::<RsrsFactorsC64>()?;
     Ok(())
 }

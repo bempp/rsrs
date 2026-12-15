@@ -771,7 +771,7 @@ where
                 sample_rows,
                 plan,
                 id_method,
-                                    options.clone(),
+                options.clone(),
                 rayon_threads,
                 symmetry,
             )?;
@@ -1306,6 +1306,21 @@ where
                     resident_memory_bytes: process_memory.resident_bytes,
                     peak_resident_memory_bytes: process_memory.peak_resident_bytes,
                 });
+                if std::env::var_os("RSRS_RUNTIME_LOG").is_some() {
+                    eprintln!(
+                        "[rsrs][batch] level={} batch={} boxes={} active={}->{} samples={} id={:.3}s near={:.3}s lu={:.3}s elapsed={:.3}s",
+                        planned_level.level,
+                        batch_index,
+                        completed_cycles,
+                        active_batch_before,
+                        active_batch_after,
+                        max_sample_rows,
+                        id_seconds,
+                        near_extraction_seconds,
+                        lu_update_seconds,
+                        batch_started.elapsed().as_secs_f64(),
+                    );
+                }
             }
             inherited_ranks = next_inherited_ranks;
             let active_columns = active
@@ -1367,6 +1382,26 @@ where
                     .unwrap_or(0),
                 estimated_next_batch_temporary_bytes: next_estimate,
             });
+            if std::env::var_os("RSRS_RUNTIME_LOG").is_some() {
+                if let Some(level) = level_reports.last() {
+                    eprintln!(
+                        "[rsrs][level] level={} boxes={} batches={} active={}->{} samples={} ranks={}..{} mean_rank={:.2} seconds={:.3} factor_bytes={} resident_bytes={} peak_bytes={}",
+                        level.level,
+                        level.boxes,
+                        level.batches,
+                        level.active_dofs_before,
+                        level.active_dofs_after,
+                        level.maximum_sample_rows_used,
+                        level.minimum_rank,
+                        level.maximum_rank,
+                        level.mean_rank,
+                        level.elapsed_seconds,
+                        level.retained_factor_bytes,
+                        level.resident_memory_bytes,
+                        level.peak_resident_memory_bytes,
+                    );
+                }
+            }
         }
 
         let active_indices = active
@@ -2339,7 +2374,7 @@ mod tests {
                 n,
                 &plan,
                 IdMethod::Rrqr,
-                        options.clone(),
+                options.clone(),
                 1,
                 MatrixSymmetry::General,
             )

@@ -17,9 +17,7 @@ pub mod sampled_multilevel;
 pub mod sampled_options;
 pub mod scheduling;
 
-#[cfg(test)]
 extern crate blas_src;
-#[cfg(test)]
 extern crate lapack_src;
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(target_os = "linux")]
 extern crate openblas_src;

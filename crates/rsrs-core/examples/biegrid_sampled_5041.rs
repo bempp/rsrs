@@ -6,7 +6,6 @@ extern crate lapack_src;
 extern crate openblas_src;
 
 use rlst::{dense::array::DynArray, dot_blas, EvaluateArray};
-use rsrs_samples::{generate_real, GeneratorSpec, TestDistribution, TestFamily};
 use rsrs_core::{
     configuration::{MatrixSymmetry, PivotMethod, SamplingConfiguration, TileSchedulingPolicy},
     elementary_factor::FactorMode,
@@ -19,6 +18,7 @@ use rsrs_core::{
     },
     scheduling::FactorizationPlan,
 };
+use rsrs_samples::{generate_real, GeneratorSpec, TestDistribution, TestFamily};
 use std::time::Instant;
 
 const CELLS: usize = 70;
@@ -228,14 +228,12 @@ fn main() {
         maximum_batch_workspace_bytes: sampling.effective_maximum_batch_workspace_bytes(),
         tile_scheduling_policy: policy,
         reuse_worker_workspaces,
-        rayon_threads_by_level: std::env::var("RSRS_RAYON_SCHEDULE")
-            .ok()
-            .map(|value| {
-                value
-                    .split(',')
-                    .map(|part| part.trim().parse().expect("invalid RSRS_RAYON_SCHEDULE"))
-                    .collect()
-            }),
+        rayon_threads_by_level: std::env::var("RSRS_RAYON_SCHEDULE").ok().map(|value| {
+            value
+                .split(',')
+                .map(|part| part.trim().parse().expect("invalid RSRS_RAYON_SCHEDULE"))
+                .collect()
+        }),
     };
     println!("tile_policy={policy:?} tile_columns={snapshot_tile_columns:?} memory_fraction={memory_fraction:?} memory_bytes={:?} reuse_workspaces={reuse_worker_workspaces} rayon_schedule={:?}", options.maximum_batch_workspace_bytes, options.rayon_threads_by_level);
     let start = Instant::now();

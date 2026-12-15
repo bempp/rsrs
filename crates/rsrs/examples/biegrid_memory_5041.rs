@@ -149,14 +149,12 @@ fn options(
         maximum_batch_workspace_bytes,
         tile_scheduling_policy,
         reuse_worker_workspaces: true,
-        rayon_threads_by_level: std::env::var("RSRS_RAYON_SCHEDULE")
-            .ok()
-            .map(|value| {
-                value
-                    .split(',')
-                    .map(|part| part.trim().parse().expect("invalid RSRS_RAYON_SCHEDULE"))
-                    .collect()
-            }),
+        rayon_threads_by_level: std::env::var("RSRS_RAYON_SCHEDULE").ok().map(|value| {
+            value
+                .split(',')
+                .map(|part| part.trim().parse().expect("invalid RSRS_RAYON_SCHEDULE"))
+                .collect()
+        }),
     }
 }
 
