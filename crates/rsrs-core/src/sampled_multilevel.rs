@@ -44,6 +44,20 @@ use std::{
 // budget in the joint path rather than relying on Rayon's small default.
 const RSRS_THREAD_STACK_BYTES: usize = 128 * 1024 * 1024;
 
+/// Return whether concise native progress output was explicitly enabled.
+///
+/// Presence alone is intentionally not enough: this makes `RSRS_RUNTIME_LOG=0`
+/// (and the usual `false`/`off` spellings) a reliable mute switch for callers
+/// that configure the environment rather than the Python runner.
+fn runtime_logging_enabled() -> bool {
+    std::env::var("RSRS_RUNTIME_LOG")
+        .map(|value| {
+            let value = value.trim().to_ascii_lowercase();
+            !matches!(value.as_str(), "" | "0" | "false" | "no" | "off")
+        })
+        .unwrap_or(false)
+}
+
 fn with_worker_workspace<Item, ResultValue>(
     reuse: bool,
     worker_workspaces: &[Mutex<RegularizedLeastSquaresWorkspace<Item>>],
@@ -875,6 +889,7 @@ where
             let mut next_inherited_ranks = HashMap::<usize, Vec<usize>>::new();
             for (batch_index, batch) in planned_level.batches.iter().enumerate() {
                 let batch_started = Instant::now();
+                let cycle_reports_before = cycle_reports.len();
                 let active_batch_before = active.iter().filter(|&&value| value).count();
                 let tasks = batch
                     .cycles
@@ -1306,19 +1321,25 @@ where
                     resident_memory_bytes: process_memory.resident_bytes,
                     peak_resident_memory_bytes: process_memory.peak_resident_bytes,
                 });
-                if std::env::var_os("RSRS_RUNTIME_LOG").is_some() {
+                if runtime_logging_enabled() {
+                    let batch_cycles = &cycle_reports[cycle_reports_before..];
                     eprintln!(
-                        "[rsrs][batch] level={} batch={} boxes={} active={}->{} samples={} id={:.3}s near={:.3}s lu={:.3}s elapsed={:.3}s",
+                        "[rsrs][batch] level={} batch={} boxes={} dofs={}->{} target={} near={} sketch={} residual={} samples={} id={:.3}s near={:.3}s lu={:.3}s batch_elapsed={:.3}s elapsed_total={:.3}s",
                         planned_level.level,
                         batch_index,
                         completed_cycles,
                         active_batch_before,
                         active_batch_after,
+                        batch_cycles.iter().map(|report| report.target_size).sum::<usize>(),
+                        batch_cycles.iter().map(|report| report.near_size).sum::<usize>(),
+                        batch_cycles.iter().map(|report| report.skeleton_size).sum::<usize>(),
+                        batch_cycles.iter().map(|report| report.redundant_size).sum::<usize>(),
                         max_sample_rows,
                         id_seconds,
                         near_extraction_seconds,
                         lu_update_seconds,
                         batch_started.elapsed().as_secs_f64(),
+                        total_start.elapsed().as_secs_f64(),
                     );
                 }
             }
@@ -1382,20 +1403,26 @@ where
                     .unwrap_or(0),
                 estimated_next_batch_temporary_bytes: next_estimate,
             });
-            if std::env::var_os("RSRS_RUNTIME_LOG").is_some() {
+            if runtime_logging_enabled() {
                 if let Some(level) = level_reports.last() {
+                    let level_cycles = &cycle_reports[cycles_before..];
                     eprintln!(
-                        "[rsrs][level] level={} boxes={} batches={} active={}->{} samples={} ranks={}..{} mean_rank={:.2} seconds={:.3} factor_bytes={} resident_bytes={} peak_bytes={}",
+                        "[rsrs][level] level={} boxes={} batches={} dofs={}->{} target={} near={} sketch={} residual={} samples={} ranks={}..{} mean_rank={:.2} seconds={:.3} elapsed_total={:.3} factor_bytes={} resident_bytes={} peak_bytes={}",
                         level.level,
                         level.boxes,
                         level.batches,
                         level.active_dofs_before,
                         level.active_dofs_after,
+                        level_cycles.iter().map(|report| report.target_size).sum::<usize>(),
+                        level_cycles.iter().map(|report| report.near_size).sum::<usize>(),
+                        level_cycles.iter().map(|report| report.skeleton_size).sum::<usize>(),
+                        level_cycles.iter().map(|report| report.redundant_size).sum::<usize>(),
                         level.maximum_sample_rows_used,
                         level.minimum_rank,
                         level.maximum_rank,
                         level.mean_rank,
                         level.elapsed_seconds,
+                        total_start.elapsed().as_secs_f64(),
                         level.retained_factor_bytes,
                         level.resident_memory_bytes,
                         level.peak_resident_memory_bytes,
