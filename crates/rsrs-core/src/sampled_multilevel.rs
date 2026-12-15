@@ -839,6 +839,20 @@ where
             .into());
         }
         let total_start = Instant::now();
+        let runtime_logging = runtime_logging_enabled();
+        if runtime_logging {
+            eprintln!("%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%");
+            eprintln!(
+                "RSRS factorization: dofs={} supplied_samples={} available_samples={} required_samples={}",
+                workspace.dimension(),
+                sample_rows,
+                workspace.rows(),
+                plan.required_sample_rows
+            );
+            eprintln!(
+                "Sampling step. Using supplied test/sketch rows (no native sampling); y/z updates are applied in place."
+            );
+        }
         let memory_before_loading = process_memory_snapshot();
         let memory_after_loading = process_memory_snapshot();
         let dimension = workspace.dimension();
@@ -886,6 +900,20 @@ where
             let level_start = Instant::now();
             let active_before = active.iter().filter(|&&value| value).count();
             let cycles_before = cycles.len();
+            if runtime_logging {
+                let merged_boxes = planned_level
+                    .batches
+                    .iter()
+                    .flat_map(|batch| batch.cycles.iter())
+                    .filter(|cycle| cycle.parent_id.is_some())
+                    .count();
+                eprintln!("%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%");
+                eprintln!(
+                    "Current Level: {}. Indices supplied by the factorization plan",
+                    planned_level.level
+                );
+                eprintln!("Number of merged boxes: {merged_boxes}");
+            }
             let mut next_inherited_ranks = HashMap::<usize, Vec<usize>>::new();
             for (batch_index, batch) in planned_level.batches.iter().enumerate() {
                 let batch_started = Instant::now();
@@ -1321,7 +1349,7 @@ where
                     resident_memory_bytes: process_memory.resident_bytes,
                     peak_resident_memory_bytes: process_memory.peak_resident_bytes,
                 });
-                if runtime_logging_enabled() {
+                if runtime_logging {
                     let batch_cycles = &cycle_reports[cycle_reports_before..];
                     eprintln!(
                         "[rsrs][batch] level={} batch={} boxes={} dofs={}->{} target={} near={} sketch={} residual={} samples={} id={:.3}s near={:.3}s lu={:.3}s batch_elapsed={:.3}s elapsed_total={:.3}s",
@@ -1403,7 +1431,7 @@ where
                     .unwrap_or(0),
                 estimated_next_batch_temporary_bytes: next_estimate,
             });
-            if runtime_logging_enabled() {
+            if runtime_logging {
                 if let Some(level) = level_reports.last() {
                     let level_cycles = &cycle_reports[cycles_before..];
                     eprintln!(
@@ -1426,6 +1454,18 @@ where
                         level.retained_factor_bytes,
                         level.resident_memory_bytes,
                         level.peak_resident_memory_bytes,
+                    );
+                    eprintln!("End level cycle. Summary:");
+                    eprintln!("-------------------------");
+                    eprintln!(
+                        "Elapsed time: {:.3} s; box count: {}; active DOFs: {} -> {}; ranks: {}..{} (mean {:.2})",
+                        level.elapsed_seconds,
+                        level.boxes,
+                        level.active_dofs_before,
+                        level.active_dofs_after,
+                        level.minimum_rank,
+                        level.maximum_rank,
+                        level.mean_rank
                     );
                 }
             }
@@ -1533,6 +1573,24 @@ where
             batches: batch_reports,
             levels: level_reports,
         };
+        if runtime_logging {
+            let sampling_ms = report.loading_seconds * 1.0e3;
+            let factorization_ms = report.factorization_seconds * 1.0e3;
+            eprintln!(
+                "Total elapsed time: {:.3} s ({} ms for loading, {:.0} ms for RSRS), with {} active samples",
+                report.factorization_seconds,
+                sampling_ms.round() as u128,
+                factorization_ms,
+                report.maximum_sample_rows_used
+            );
+            eprintln!(
+                "Memory maxima: sample buffer ~= {} bytes, factors ~= {} bytes, peak resident ~= {} bytes",
+                report.sample_buffer_bytes,
+                report.factor_memory.total_bytes,
+                report.peak_resident_memory_bytes
+            );
+            eprintln!("%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%");
+        }
         Ok((factorization, report))
     }
 
