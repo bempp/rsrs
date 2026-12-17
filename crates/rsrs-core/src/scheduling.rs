@@ -96,7 +96,8 @@ impl FactorizationPlan {
         minimum_rank: usize,
     ) -> Vec<usize> {
         let padding = round_up_to_multiple_of_five(oversampling);
-        let mut budgets = self.levels
+        let mut budgets = self
+            .levels
             .iter()
             .map(|level| {
                 level

@@ -211,10 +211,7 @@ impl<Item: RlstScalar> InMemorySampleWorkspace<Item> {
         })
     }
 
-    fn compact_array(
-        source: &DynArray<Item, 2>,
-        active_local: &[usize],
-    ) -> DynArray<Item, 2> {
+    fn compact_array(source: &DynArray<Item, 2>, active_local: &[usize]) -> DynArray<Item, 2> {
         let rows = source.shape()[0];
         let mut compact = DynArray::<Item, 2>::from_shape([rows, active_local.len()]);
         for row in 0..rows {
