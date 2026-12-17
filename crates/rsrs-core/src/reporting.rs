@@ -124,7 +124,29 @@ pub struct FactorizationReport {
     pub maximum_sample_rows_used: usize,
     pub required_sample_rows: usize,
     pub loading_seconds: f64,
+    /// Wall-clock time for the complete factorization call, including
+    /// workspace/checkpoint I/O. Numerical RSRS work is reported separately
+    /// in `factorization_seconds`.
+    #[serde(default)]
+    pub total_seconds: f64,
     pub factorization_seconds: f64,
+    /// Time spent publishing resumable checkpoints, reported separately from
+    /// numerical factorization work.
+    #[serde(default)]
+    pub checkpoint_seconds: f64,
+    /// Time spent reading sample blocks from a disk-backed workspace.
+    #[serde(default)]
+    pub workspace_read_seconds: f64,
+    /// Time spent writing/evicting dirty sample blocks.
+    #[serde(default)]
+    pub workspace_write_seconds: f64,
+    /// Time spent compacting the workspace at level boundaries.
+    #[serde(default)]
+    pub workspace_compaction_seconds: f64,
+    #[serde(default)]
+    pub workspace_read_blocks: usize,
+    #[serde(default)]
+    pub workspace_write_blocks: usize,
     /// Time spent extracting the final active diagonal block.
     #[serde(default)]
     pub extraction_seconds: f64,

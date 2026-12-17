@@ -4,7 +4,7 @@ use crate::{
     configuration::{
         MatrixSymmetry, ParentRankPolicy, PivotMethod, RankSelection, TileSchedulingPolicy,
     },
-    diagonal_block::{IndexedDiagonalBlock, SquareBlock},
+    diagonal_block::{IndexedDiagonalBlock, IndexedDiagonalBlockSnapshot, SquareBlock},
     elementary_factor::{commit_left_update, commit_right_update, FactorMode, IndexedRightUpdate},
     interpolative_decomposition::IdMethod,
     regularized_least_squares::{
@@ -18,7 +18,10 @@ use crate::{
         InMemorySampleWorkspace, MutableSampleWorkspace, SampleFamily, WorkspaceMemoryContext,
         WorkspaceMemoryState,
     },
-    sampled_cycle::{PreparedSampledCycle, SampledCycleError, SampledSkeletonizationCycle},
+    sampled_cycle::{
+        PreparedSampledCycle, SampledCycleError, SampledSkeletonizationCycle,
+        SampledSkeletonizationCycleSnapshot,
+    },
     sampled_id::{
         extract_sampled_near_blocks, extract_sampled_near_blocks_with_symmetry, SampleBlock,
         SampleError, SampleProvider, ZMode,
@@ -27,14 +30,17 @@ use crate::{
         ExtractionOptions, NullificationMethod, PivotOptions, SampledFactorizationOptions,
     },
     scheduling::{FactorizationPlan, PlannedLevel},
+    streaming::{CheckpointStore, StreamingCheckpoint},
 };
 use num::Zero;
 use rlst::{
     dense::{array::DynArray, linalg::lapack::interpolative_decomposition::MatrixId},
     Gemm, HermitianRankK, Lapack,
 };
+use serde::{de::DeserializeOwned, Serialize};
 use std::{
     collections::{HashMap, HashSet},
+    path::PathBuf,
     sync::{Arc, Mutex},
     time::Instant,
 };
@@ -174,6 +180,24 @@ pub struct ExecutedSampledCycle<Item: MatrixId + Lapack> {
     pub level: usize,
     pub batch: usize,
     pub cycle: SampledSkeletonizationCycle<Item>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ExecutedSampledCycleSnapshot<Item> {
+    pub(crate) level: usize,
+    pub(crate) batch: usize,
+    pub(crate) cycle: SampledSkeletonizationCycleSnapshot<Item>,
+}
+
+/// Complete portable factor state. The Rayon pool is intentionally omitted;
+/// it is recreated when restoring with the requested apply-thread count.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct SampledMultilevelFactorizationSnapshot<Item> {
+    pub(crate) version: u32,
+    pub(crate) dimension: usize,
+    pub(crate) cycles: Vec<ExecutedSampledCycleSnapshot<Item>>,
+    pub(crate) active_indices: Vec<usize>,
+    pub(crate) diagonal: Vec<IndexedDiagonalBlockSnapshot<Item>>,
 }
 
 /// Multilevel sampled RSRS. Only O(s n) test/sketch storage is retained; the
@@ -412,6 +436,172 @@ impl<Item: MatrixId + Lapack + Gemm + HermitianRankK> SampledMultilevelFactoriza
 where
     Item::Real: Into<Item>,
 {
+    /// Build a durable factor snapshot from the state accumulated so far.
+    /// This is used by the streaming checkpoint path before the final
+    /// diagonal block has been extracted.
+    fn snapshot_parts(
+        dimension: usize,
+        cycles: &[ExecutedSampledCycle<Item>],
+        active: &[bool],
+        diagonal: &[IndexedDiagonalBlock<Item>],
+    ) -> Result<SampledMultilevelFactorizationSnapshot<Item>, SampledCycleError> {
+        Ok(SampledMultilevelFactorizationSnapshot {
+            version: 1,
+            dimension,
+            cycles: cycles
+                .iter()
+                .map(|executed| ExecutedSampledCycleSnapshot {
+                    level: executed.level,
+                    batch: executed.batch,
+                    cycle: executed.cycle.snapshot(),
+                })
+                .collect(),
+            active_indices: active
+                .iter()
+                .enumerate()
+                .filter_map(|(index, &is_active)| is_active.then_some(index))
+                .collect(),
+            diagonal: diagonal
+                .iter()
+                .map(IndexedDiagonalBlock::snapshot)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(SampledCycleError::InvalidPlan)?,
+        })
+    }
+
+    fn restore_snapshot_parts(
+        snapshot: SampledMultilevelFactorizationSnapshot<Item>,
+    ) -> Result<
+        (
+            Vec<ExecutedSampledCycle<Item>>,
+            Vec<bool>,
+            Vec<IndexedDiagonalBlock<Item>>,
+        ),
+        SampledCycleError,
+    > {
+        if snapshot.version != 1 {
+            return Err(SampledCycleError::InvalidPlan(format!(
+                "unsupported sampled factorization version {}",
+                snapshot.version
+            )));
+        }
+        let cycles = snapshot
+            .cycles
+            .into_iter()
+            .map(|executed| {
+                Ok(ExecutedSampledCycle {
+                    level: executed.level,
+                    batch: executed.batch,
+                    cycle: SampledSkeletonizationCycle::from_snapshot(executed.cycle)?,
+                })
+            })
+            .collect::<Result<Vec<_>, SampledCycleError>>()?;
+        let mut active = vec![false; snapshot.dimension];
+        for index in snapshot.active_indices {
+            if index >= active.len() {
+                return Err(SampledCycleError::InvalidPlan(
+                    "factor snapshot active index is outside the operator dimension".into(),
+                ));
+            }
+            active[index] = true;
+        }
+        let diagonal = snapshot
+            .diagonal
+            .into_iter()
+            .map(IndexedDiagonalBlock::from_snapshot)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(SampledCycleError::InvalidPlan)?;
+        Ok((cycles, active, diagonal))
+    }
+
+    pub(crate) fn snapshot(&self) -> SampledMultilevelFactorizationSnapshot<Item> {
+        SampledMultilevelFactorizationSnapshot {
+            version: 1,
+            dimension: self.dimension,
+            cycles: self
+                .cycles
+                .iter()
+                .map(|executed| ExecutedSampledCycleSnapshot {
+                    level: executed.level,
+                    batch: executed.batch,
+                    cycle: executed.cycle.snapshot(),
+                })
+                .collect(),
+            active_indices: self.active_indices.clone(),
+            diagonal: self
+                .diagonal
+                .iter()
+                .map(IndexedDiagonalBlock::snapshot)
+                .collect::<Result<Vec<_>, _>>()
+                .expect("factor diagonal blocks are valid"),
+        }
+    }
+
+    pub(crate) fn from_snapshot(
+        snapshot: SampledMultilevelFactorizationSnapshot<Item>,
+        rayon_threads: usize,
+    ) -> Result<Self, SampledCycleError> {
+        if snapshot.version != 1 {
+            return Err(SampledCycleError::InvalidPlan(format!(
+                "unsupported sampled factorization version {}",
+                snapshot.version
+            )));
+        }
+        let cycles = snapshot
+            .cycles
+            .into_iter()
+            .map(|executed| {
+                Ok(ExecutedSampledCycle {
+                    level: executed.level,
+                    batch: executed.batch,
+                    cycle: SampledSkeletonizationCycle::from_snapshot(executed.cycle)?,
+                })
+            })
+            .collect::<Result<Vec<_>, SampledCycleError>>()?;
+        let diagonal = snapshot
+            .diagonal
+            .into_iter()
+            .map(IndexedDiagonalBlock::from_snapshot)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(SampledCycleError::InvalidPlan)?;
+        let apply_pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(rayon_threads.max(1))
+            .stack_size(RSRS_THREAD_STACK_BYTES)
+            .build()
+            .map_err(|error| SampledCycleError::InvalidPlan(error.to_string()))?;
+        Ok(Self {
+            dimension: snapshot.dimension,
+            cycles,
+            active_indices: snapshot.active_indices,
+            diagonal,
+            apply_pool,
+        })
+    }
+
+    /// Persist the complete factor collection as an atomic JSON checkpoint.
+    /// The sample workspace remains a separate payload and is referenced by
+    /// the streaming checkpoint metadata.
+    pub fn save_snapshot(&self, path: impl AsRef<std::path::Path>) -> std::io::Result<()>
+    where
+        Item: Serialize,
+    {
+        CheckpointStore::new(path).write_payload(&self.snapshot())
+    }
+
+    /// Restore a factor collection and recreate its apply pool.
+    pub fn load_snapshot(
+        path: impl AsRef<std::path::Path>,
+        rayon_threads: usize,
+    ) -> Result<Self, SampledCycleError>
+    where
+        Item: DeserializeOwned,
+    {
+        let snapshot = CheckpointStore::new(path)
+            .read_payload()
+            .map_err(|error| SampledCycleError::InvalidPlan(error.to_string()))?;
+        Self::from_snapshot(snapshot, rayon_threads)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn factorize<Provider: SampleProvider<Item>>(
         provider: &Provider,
@@ -621,6 +811,7 @@ where
             .map_err(|error| SampledCycleError::InvalidPlan(error.to_string()))?;
         let sample_buffer_bytes = sample_block_bytes(&samples);
         let factor_memory = factor_memory(&cycles, &diagonal);
+        let total_seconds = total_start.elapsed().as_secs_f64();
         let factorization = Self {
             dimension,
             cycles,
@@ -636,7 +827,14 @@ where
             maximum_sample_rows_used: sample_rows,
             required_sample_rows,
             loading_seconds,
-            factorization_seconds: total_start.elapsed().as_secs_f64(),
+            total_seconds,
+            factorization_seconds: (total_seconds - loading_seconds).max(0.0),
+            checkpoint_seconds: 0.0,
+            workspace_read_seconds: 0.0,
+            workspace_write_seconds: 0.0,
+            workspace_compaction_seconds: 0.0,
+            workspace_read_blocks: 0,
+            workspace_write_blocks: 0,
             extraction_seconds: 0.0,
             resident_memory_before_loading_bytes: memory_before_loading.resident_bytes,
             resident_memory_after_loading_bytes: memory_after_loading.resident_bytes,
@@ -812,7 +1010,7 @@ where
         symmetry: MatrixSymmetry,
     ) -> Result<(Self, FactorizationReport), SampledCycleError>
     where
-        Item: Send + Sync,
+        Item: Send + Sync + serde::Serialize,
         Item::Real: Send + Sync,
         Workspace: MutableSampleWorkspace<Item>,
     {
@@ -841,6 +1039,16 @@ where
         }
         let total_start = Instant::now();
         let runtime_logging = runtime_logging_enabled();
+        // Optional progress checkpointing is deliberately environment-gated
+        // so existing callers and reports remain byte-for-byte compatible.
+        // The transformed sample workspace is published by
+        // `finish_level`; only then do we publish this control checkpoint.
+        let checkpoint_store = std::env::var_os("RSRS_CHECKPOINT_PATH")
+            .map(PathBuf::from)
+            .map(CheckpointStore::new);
+        let checkpoint_case =
+            std::env::var("RSRS_CHECKPOINT_CASE").unwrap_or_else(|_| "unidentified".to_string());
+        let mut checkpoint_io_seconds = 0.0;
         if runtime_logging {
             eprintln!("%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%");
             eprintln!(
@@ -860,6 +1068,38 @@ where
         let mut active = vec![true; dimension];
         let mut cycles = Vec::new();
         let mut diagonal = Vec::new();
+        let resume_next_level = if let Some(path) = std::env::var_os("RSRS_RESUME_FACTOR_SNAPSHOT")
+        {
+            let snapshot = CheckpointStore::new(path)
+                .read_payload::<SampledMultilevelFactorizationSnapshot<Item>>()
+                .map_err(|error| SampledCycleError::InvalidPlan(error.to_string()))?;
+            if snapshot.dimension != dimension {
+                return Err(SampledCycleError::InvalidPlan(format!(
+                    "resume factor snapshot dimension {} differs from workspace dimension {}",
+                    snapshot.dimension, dimension
+                )));
+            }
+            let next_level = std::env::var("RSRS_RESUME_NEXT_LEVEL")
+                .ok()
+                .and_then(|value| value.parse::<usize>().ok())
+                .unwrap_or(0);
+            let (restored_cycles, restored_active, restored_diagonal) =
+                Self::restore_snapshot_parts(snapshot)?;
+            cycles = restored_cycles;
+            active = restored_active;
+            diagonal = restored_diagonal;
+            if runtime_logging {
+                eprintln!(
+                    "Resuming RSRS factorization at level {} with {} active DOFs and {} prior cycles",
+                    next_level,
+                    active.iter().filter(|&&value| value).count(),
+                    cycles.len()
+                );
+            }
+            next_level
+        } else {
+            0
+        };
         let mut cycle_reports = Vec::new();
         let mut batch_reports = Vec::new();
         let mut level_reports = Vec::new();
@@ -880,6 +1120,9 @@ where
         }
 
         for (level_position, planned_level) in plan.levels.iter().enumerate() {
+            if planned_level.level < resume_next_level {
+                continue;
+            }
             let level_rayon_threads = options
                 .rayon_threads_by_level
                 .as_ref()
@@ -1450,6 +1693,75 @@ where
                     .unwrap_or(0),
                 estimated_next_batch_temporary_bytes: next_estimate,
             });
+            if let Some(store) = checkpoint_store.as_ref() {
+                let checkpoint_started = Instant::now();
+                let active_columns = active
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, &is_active)| is_active.then_some(index))
+                    .collect::<Vec<_>>();
+                let mut checkpoint = StreamingCheckpoint::new(dimension, &checkpoint_case);
+                checkpoint.completed_level = planned_level.level;
+                checkpoint.next_level = planned_level.level.saturating_add(1);
+                checkpoint.active_columns = active_columns;
+                checkpoint.available_y_rows = workspace.rows();
+                checkpoint.available_z_rows = if workspace.has_z() {
+                    workspace.rows()
+                } else {
+                    0
+                };
+                checkpoint.consumed_y_rows = maximum_sample_rows_used;
+                checkpoint.consumed_z_rows = if workspace.has_z() {
+                    maximum_sample_rows_used
+                } else {
+                    0
+                };
+                checkpoint.factorization_seconds = total_start.elapsed().as_secs_f64();
+                checkpoint.resident_memory_bytes = process_memory.resident_bytes;
+                checkpoint.peak_resident_memory_bytes = process_memory.peak_resident_bytes;
+                checkpoint.workspace = Some("published_by_sample_workspace".to_string());
+                checkpoint.workspace_generation = Some(planned_level.level as u64 + 1);
+                // Publish the factor state before the control checkpoint. The
+                // latter is the commit marker: a reader will never observe a
+                // checkpoint referring to a factor file that was only partly
+                // written.
+                let factor_path = store.path().with_file_name(format!(
+                    "{}.level{}.factor.json",
+                    store
+                        .path()
+                        .file_stem()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or("rsrs-checkpoint"),
+                    planned_level.level
+                ));
+                let factor_store = CheckpointStore::new(&factor_path);
+                let factor_snapshot = Self::snapshot_parts(dimension, &cycles, &active, &diagonal)?;
+                factor_store
+                    .write_payload(&factor_snapshot)
+                    .map_err(|error| {
+                        SampledCycleError::InvalidPlan(format!(
+                            "failed to publish RSRS factor snapshot {}: {error}",
+                            factor_path.display()
+                        ))
+                    })?;
+                checkpoint.factor_snapshot = Some(factor_path.to_string_lossy().into_owned());
+                store.write(&checkpoint).map_err(|error| {
+                    SampledCycleError::InvalidPlan(format!(
+                        "failed to publish RSRS checkpoint {}: {error}",
+                        store.path().display()
+                    ))
+                })?;
+                checkpoint.checkpoint_seconds = checkpoint_started.elapsed().as_secs_f64();
+                checkpoint_io_seconds += checkpoint.checkpoint_seconds;
+                if runtime_logging {
+                    eprintln!(
+                        "[rsrs][checkpoint] level={} active_dofs={} path={}",
+                        planned_level.level,
+                        checkpoint.active_columns.len(),
+                        store.path().display()
+                    );
+                }
+            }
             if runtime_logging {
                 if let Some(level) = level_reports.last() {
                     let level_cycles = &cycle_reports[cycles_before..];
@@ -1614,6 +1926,12 @@ where
             .map(|state| state.estimated_next_batch_bytes)
             .max()
             .unwrap_or(0);
+        let workspace_io = workspace.io_statistics();
+        let total_seconds = total_start.elapsed().as_secs_f64();
+        let io_seconds = checkpoint_io_seconds
+            + workspace_io.read_seconds
+            + workspace_io.write_seconds
+            + workspace_io.compaction_seconds;
         let report = FactorizationReport {
             dimension,
             available_sample_rows: workspace.rows(),
@@ -1621,7 +1939,14 @@ where
             maximum_sample_rows_used,
             required_sample_rows: plan.required_sample_rows,
             loading_seconds: 0.0,
-            factorization_seconds: total_start.elapsed().as_secs_f64(),
+            total_seconds,
+            factorization_seconds: (total_seconds - io_seconds).max(0.0),
+            checkpoint_seconds: checkpoint_io_seconds,
+            workspace_read_seconds: workspace_io.read_seconds,
+            workspace_write_seconds: workspace_io.write_seconds,
+            workspace_compaction_seconds: workspace_io.compaction_seconds,
+            workspace_read_blocks: workspace_io.read_blocks,
+            workspace_write_blocks: workspace_io.write_blocks,
             extraction_seconds,
             resident_memory_before_loading_bytes: memory_before_loading.resident_bytes,
             resident_memory_after_loading_bytes: memory_after_loading.resident_bytes,
@@ -1642,10 +1967,11 @@ where
             let sampling_ms = report.loading_seconds * 1.0e3;
             let factorization_ms = report.factorization_seconds * 1.0e3;
             eprintln!(
-                "Total elapsed time: {:.3} s ({} ms for loading, {:.0} ms for RSRS), with {} active samples",
-                report.factorization_seconds,
+                "Total elapsed time: {:.3} s ({} ms for loading, {:.0} ms numerical RSRS, {:.0} ms workspace/checkpoint I/O), with {} active samples",
+                report.total_seconds,
                 sampling_ms.round() as u128,
                 factorization_ms,
+                (report.total_seconds - report.loading_seconds - report.factorization_seconds) * 1.0e3,
                 report.maximum_sample_rows_used
             );
             eprintln!(
@@ -2474,6 +2800,34 @@ mod tests {
                 }
             }
         }
+        let restored =
+            SampledMultilevelFactorization::from_snapshot(factors.snapshot(), 2).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let snapshot_path = directory.path().join("factor.json");
+        factors.save_snapshot(&snapshot_path).unwrap();
+        let restored_from_disk =
+            SampledMultilevelFactorization::load_snapshot(&snapshot_path, 2).unwrap();
+        for mode in [
+            FactorMode::NoTrans,
+            FactorMode::Transpose,
+            FactorMode::Adjoint,
+            FactorMode::Conjugate,
+        ] {
+            let expected = factors.apply(&rhs, mode, false).unwrap();
+            let actual = restored.apply(&rhs, mode, false).unwrap();
+            let disk_actual = restored_from_disk.apply(&rhs, mode, false).unwrap();
+            for row in 0..n {
+                for column in 0..2 {
+                    assert!(
+                        RlstScalar::abs(expected[[row, column]] - actual[[row, column]]) < 2.0e-9
+                    );
+                    assert!(
+                        RlstScalar::abs(expected[[row, column]] - disk_actual[[row, column]])
+                            < 2.0e-9
+                    );
+                }
+            }
+        }
 
         // The planned joint path must retire redundant DOFs only after the
         // complete LU batch and exclude them from the next batch's near field.
@@ -2561,7 +2915,10 @@ mod tests {
         assert_eq!(report.maximum_sample_rows_used, n);
         assert_eq!(
             report.sample_buffer_bytes,
-            (4 * n * n * std::mem::size_of::<c64>()) as u64
+            // The in-memory workspace is compacted after each level; the
+            // final resident sample block therefore has the final six active
+            // columns rather than the original n columns.
+            (4 * n * 6 * std::mem::size_of::<c64>()) as u64
         );
         assert_eq!(
             report.factor_memory.total_bytes,

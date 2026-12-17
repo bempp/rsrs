@@ -64,6 +64,9 @@ pub struct Hdf5WorkingStore {
     metadata: SampleCacheMetadata,
     current_is_raw: bool,
     generation: u64,
+    /// Number of compact checkpoints to retain. `None` keeps all history;
+    /// `Some(1)` keeps only the current checkpoint.
+    checkpoint_retention: Option<usize>,
 }
 
 impl Hdf5WorkingStore {
@@ -122,7 +125,64 @@ impl Hdf5WorkingStore {
             metadata,
             current_is_raw: true,
             generation: 0,
+            checkpoint_retention: None,
         })
+    }
+
+    /// Reopen a previously published compacted workspace generation.
+    ///
+    /// The raw cache remains the immutable source of metadata and scalar
+    /// type; `current_path` supplies the transformed active-column payload.
+    /// A new overlay is created so resumed work cannot mutate the checkpoint
+    /// that was used for recovery.
+    pub fn open_checkpoint(
+        raw_path: impl AsRef<Path>,
+        workspace: impl AsRef<Path>,
+        current_path: impl AsRef<Path>,
+        rows: usize,
+        block_columns: usize,
+    ) -> Result<Self, WorkingCacheError> {
+        let mut store = Self::create(raw_path, workspace, rows, block_columns)?;
+        let current_path = current_path.as_ref().to_path_buf();
+        let current = File::open(&current_path).map_err(backend)?;
+        let globals = current
+            .dataset("global_columns")
+            .map_err(backend)?
+            .read_1d::<u64>()
+            .map_err(backend)?
+            .iter()
+            .map(|&value| value as usize)
+            .collect::<Vec<_>>();
+        if globals.is_empty() {
+            return Err(WorkingCacheError::InvalidBlock(
+                "checkpoint workspace contains no active columns".into(),
+            ));
+        }
+        if globals
+            .iter()
+            .any(|&column| column >= store.metadata.operator_dimension)
+        {
+            return Err(WorkingCacheError::InvalidBlock(
+                "checkpoint workspace contains an out-of-range global column".into(),
+            ));
+        }
+        let shape = current
+            .dataset("working/y_test/real")
+            .map_err(backend)?
+            .shape();
+        if shape != vec![rows, globals.len()] {
+            return Err(WorkingCacheError::InvalidBlock(format!(
+                "checkpoint workspace shape {shape:?} does not match [{rows}, {}]",
+                globals.len()
+            )));
+        }
+        store.current = current;
+        store.current_path = current_path;
+        store.active_columns = globals;
+        store.current_is_raw = false;
+        store.generation = 1;
+        store.reset_overlay()?;
+        Ok(store)
     }
 
     pub fn raw_path(&self) -> &Path {
@@ -131,6 +191,10 @@ impl Hdf5WorkingStore {
 
     pub fn current_path(&self) -> &Path {
         &self.current_path
+    }
+
+    pub fn operator_dimension(&self) -> usize {
+        self.metadata.operator_dimension
     }
 
     pub fn active_columns(&self) -> &[usize] {
@@ -151,6 +215,10 @@ impl Hdf5WorkingStore {
 
     pub fn scalar_kind(&self) -> ScalarKind {
         self.scalar_kind
+    }
+
+    pub fn set_checkpoint_retention(&mut self, retention: Option<usize>) {
+        self.checkpoint_retention = retention.filter(|&value| value > 0);
     }
 
     fn block_range(&self, block: usize) -> Result<std::ops::Range<usize>, WorkingCacheError> {
@@ -449,6 +517,36 @@ impl Hdf5WorkingStore {
         ))
     }
 
+    fn prune_checkpoints(&self) -> Result<(), WorkingCacheError> {
+        let Some(retain) = self.checkpoint_retention else {
+            return Ok(());
+        };
+        let mut files = fs::read_dir(&self.workspace)
+            .map_err(backend)?
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .map(|name| name.starts_with("checkpoint_level_") && name.ends_with(".h5"))
+                    .unwrap_or(false)
+            })
+            .collect::<Vec<_>>();
+        files.sort_by_key(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| name.rsplit("_generation_").next())
+                .and_then(|name| name.strip_suffix(".h5"))
+                .and_then(|value| value.parse::<u64>().ok())
+                .unwrap_or(0)
+        });
+        let remove_count = files.len().saturating_sub(retain);
+        for path in files.into_iter().take(remove_count) {
+            fs::remove_file(path).map_err(backend)?;
+        }
+        Ok(())
+    }
+
     fn prepare_checkpoint(
         &self,
         path: &Path,
@@ -567,6 +665,7 @@ impl Hdf5WorkingStore {
         self.current_is_raw = false;
         self.generation = generation;
         self.reset_overlay()?;
+        self.prune_checkpoints()?;
         Ok(generation)
     }
 
@@ -654,6 +753,7 @@ impl Hdf5WorkingStore {
         self.current_is_raw = false;
         self.generation = generation;
         self.reset_overlay()?;
+        self.prune_checkpoints()?;
         Ok(generation)
     }
 }

@@ -295,8 +295,76 @@ fn finish(
         .sum::<f64>()
         .sqrt();
     let solution_sum = (0..DIM).map(|row| solution[[row, 0]]).sum::<f64>();
+    let id_seconds: f64 = report.batches.iter().map(|batch| batch.id_seconds).sum();
+    let id_update_seconds: f64 = report
+        .batches
+        .iter()
+        .map(|batch| batch.id_update_seconds)
+        .sum();
+    let near_extraction_seconds: f64 = report
+        .batches
+        .iter()
+        .map(|batch| batch.near_extraction_seconds)
+        .sum();
+    let lu_update_seconds: f64 = report
+        .batches
+        .iter()
+        .map(|batch| batch.lu_update_seconds)
+        .sum();
+    let batch_elapsed_seconds: f64 = report
+        .batches
+        .iter()
+        .map(|batch| batch.elapsed_seconds)
+        .sum();
+    let batch_stage_seconds = id_seconds
+        + id_update_seconds
+        + near_extraction_seconds
+        + lu_update_seconds;
+    let batch_other_seconds = (batch_elapsed_seconds - batch_stage_seconds).max(0.0);
     println!("mode={mode}");
-    println!("factorization_seconds={seconds:.6}");
+    println!(
+        "factorization_seconds={:.6}",
+        report.factorization_seconds
+    );
+    println!("loading_seconds={:.6}", report.loading_seconds);
+    println!("checkpoint_seconds={:.6}", report.checkpoint_seconds);
+    println!("total_factorization_call_seconds={:.6}", report.total_seconds);
+    println!("benchmark_wall_seconds={seconds:.6}");
+    println!("id_seconds={id_seconds:.6}");
+    println!("id_update_seconds={id_update_seconds:.6}");
+    println!("near_extraction_seconds={near_extraction_seconds:.6}");
+    println!("lu_update_seconds={lu_update_seconds:.6}");
+    println!("final_extraction_seconds={:.6}", report.extraction_seconds);
+    println!("batch_elapsed_seconds={batch_elapsed_seconds:.6}");
+    println!("batch_other_seconds={batch_other_seconds:.6}");
+    for level in &report.levels {
+        let sizes = report
+            .cycles
+            .iter()
+            .filter(|cycle| cycle.level == level.level)
+            .map(|cycle| cycle.target_size)
+            .collect::<Vec<_>>();
+        let average_box_size = if sizes.is_empty() {
+            0.0
+        } else {
+            sizes.iter().sum::<usize>() as f64 / sizes.len() as f64
+        };
+        println!(
+            "level={} level_seconds={:.6} boxes={} average_box_size={:.6} samples_used={} resident_bytes={} peak_resident_bytes={}",
+            level.level,
+            level.elapsed_seconds,
+            level.boxes,
+            average_box_size,
+            level.maximum_sample_rows_used,
+            level.resident_memory_bytes,
+            level.peak_resident_memory_bytes
+        );
+    }
+    println!("workspace_read_seconds={:.6}", report.workspace_read_seconds);
+    println!("workspace_write_seconds={:.6}", report.workspace_write_seconds);
+    println!("workspace_compaction_seconds={:.6}", report.workspace_compaction_seconds);
+    println!("workspace_read_blocks={}", report.workspace_read_blocks);
+    println!("workspace_write_blocks={}", report.workspace_write_blocks);
     println!(
         "forward_relative_l2_error={:.12e}",
         relative_l2(&approximation, &reference)
@@ -405,14 +473,37 @@ fn run_lru(
     maximum_batch_workspace_bytes: Option<usize>,
     tile_scheduling_policy: TileSchedulingPolicy,
 ) {
-    let mut workspace = Hdf5SampleWorkspace::create_real(
-        path,
-        workspace_path,
-        SAMPLE_ROWS,
-        block_columns,
-        budget_bytes,
-    )
-    .unwrap();
+    // A resume run must reopen the compacted generation published by the
+    // preceding checkpoint.  Creating a fresh working cache here would erase
+    // the transformed samples while still restoring the factor metadata,
+    // producing a numerically invalid solve.
+    let mut workspace = if let Ok(next_level) = std::env::var("RSRS_RESUME_NEXT_LEVEL") {
+        let next_level = next_level.parse::<usize>().expect("invalid RSRS_RESUME_NEXT_LEVEL");
+        assert!(next_level > 0, "resume level must be positive");
+        let current = workspace_path.join(format!(
+            "checkpoint_level_{}_generation_{}.h5",
+            next_level - 1,
+            next_level
+        ));
+        Hdf5SampleWorkspace::open_real_checkpoint(
+            path,
+            workspace_path,
+            current,
+            SAMPLE_ROWS,
+            block_columns,
+            budget_bytes,
+        )
+        .unwrap()
+    } else {
+        Hdf5SampleWorkspace::create_real(
+            path,
+            workspace_path,
+            SAMPLE_ROWS,
+            block_columns,
+            budget_bytes,
+        )
+        .unwrap()
+    };
     let started = Instant::now();
     let (factors, report) =
         SampledMultilevelFactorization::factorize_planned_workspace_with_report_and_options(

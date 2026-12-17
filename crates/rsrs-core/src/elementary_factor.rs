@@ -1,4 +1,5 @@
 use rlst::{dense::array::DynArray, RlstScalar};
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
 /// A sparse row update computed from an immutable factor-application input.
@@ -46,6 +47,19 @@ pub enum FactorMode {
     Conjugate,
 }
 
+/// Portable representation of an elementary factor.  The matrix payload is
+/// row-major and intentionally independent of RLST's allocator/layout.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct ElementaryFactorSnapshot<Item> {
+    pub(crate) version: u32,
+    pub(crate) dimension: usize,
+    pub(crate) source_indices: Vec<usize>,
+    pub(crate) target_indices: Vec<usize>,
+    pub(crate) rows: usize,
+    pub(crate) columns: usize,
+    pub(crate) update: Vec<Item>,
+}
+
 /// An indexed RSRS elimination factor
 ///
 /// ```text
@@ -63,6 +77,45 @@ pub struct ElementaryFactor<Item: RlstScalar> {
 }
 
 impl<Item: RlstScalar> ElementaryFactor<Item> {
+    pub(crate) fn snapshot(&self) -> ElementaryFactorSnapshot<Item> {
+        ElementaryFactorSnapshot {
+            version: 1,
+            dimension: self.dimension,
+            source_indices: self.source_indices.clone(),
+            target_indices: self.target_indices.clone(),
+            rows: self.update.shape()[0],
+            columns: self.update.shape()[1],
+            update: self
+                .update
+                .data()
+                .expect("owned factor updates are contiguous")
+                .to_vec(),
+        }
+    }
+
+    pub(crate) fn from_snapshot(snapshot: ElementaryFactorSnapshot<Item>) -> Result<Self, String> {
+        if snapshot.version != 1 {
+            return Err(format!(
+                "unsupported elementary factor version {}",
+                snapshot.version
+            ));
+        }
+        if snapshot.update.len() != snapshot.rows.saturating_mul(snapshot.columns) {
+            return Err("elementary factor snapshot payload has invalid length".into());
+        }
+        let mut update = DynArray::<Item, 2>::from_shape([snapshot.rows, snapshot.columns]);
+        update
+            .data_mut()
+            .expect("owned factor updates are contiguous")
+            .copy_from_slice(&snapshot.update);
+        Self::new(
+            snapshot.dimension,
+            snapshot.source_indices,
+            snapshot.target_indices,
+            update,
+        )
+    }
+
     pub fn new(
         dimension: usize,
         source_indices: Vec<usize>,
@@ -335,6 +388,22 @@ impl<Item: RlstScalar> FactorSequence<Item> {
 mod tests {
     use super::*;
     use rlst::base_types::c64;
+
+    #[test]
+    fn elementary_factor_snapshot_round_trip() {
+        let mut update = DynArray::<f64, 2>::from_shape([2, 1]);
+        update[[0, 0]] = 0.25;
+        update[[1, 0]] = -0.5;
+        let factor = ElementaryFactor::new(4, vec![0], vec![2, 3], update).unwrap();
+        let restored = ElementaryFactor::from_snapshot(factor.snapshot()).unwrap();
+        assert_eq!(restored.dimension(), factor.dimension());
+        assert_eq!(restored.source_indices(), factor.source_indices());
+        assert_eq!(restored.target_indices(), factor.target_indices());
+        assert_eq!(
+            restored.update().data().unwrap(),
+            factor.update().data().unwrap()
+        );
+    }
 
     fn dense_factor<Item: RlstScalar>(
         factor: &ElementaryFactor<Item>,

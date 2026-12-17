@@ -149,6 +149,11 @@ pub struct LruSketchCache<Item, Store> {
     peak_resident_bytes: usize,
     clock: u64,
     blocks: HashMap<BlockKey, ResidentBlock<Item>>,
+    read_seconds: f64,
+    write_seconds: f64,
+    compaction_seconds: f64,
+    read_blocks: usize,
+    write_blocks: usize,
 }
 
 impl<Item, Store> LruSketchCache<Item, Store>
@@ -163,6 +168,11 @@ where
             peak_resident_bytes: 0,
             clock: 0,
             blocks: HashMap::new(),
+            read_seconds: 0.0,
+            write_seconds: 0.0,
+            compaction_seconds: 0.0,
+            read_blocks: 0,
+            write_blocks: 0,
         }
     }
 
@@ -180,6 +190,16 @@ where
 
     pub fn budget_bytes(&self) -> usize {
         self.budget_bytes
+    }
+
+    pub fn io_statistics(&self) -> (f64, f64, f64, usize, usize) {
+        (
+            self.read_seconds,
+            self.write_seconds,
+            self.compaction_seconds,
+            self.read_blocks,
+            self.write_blocks,
+        )
     }
 
     pub fn set_budget_bytes(&mut self, budget_bytes: usize) -> Result<(), WorkingCacheError> {
@@ -213,7 +233,10 @@ where
             self.touch(key);
             return Ok(());
         }
+        let started = std::time::Instant::now();
         let block = self.store.load_block(key)?;
+        self.read_seconds += started.elapsed().as_secs_f64();
+        self.read_blocks += 1;
         block.validate()?;
         let bytes = block.bytes();
         if bytes > self.budget_bytes {
@@ -259,7 +282,10 @@ where
             .remove(&key)
             .expect("an LRU key selected from the map must exist");
         if resident.dirty {
+            let started = std::time::Instant::now();
             self.store.store_block(key, &resident.block)?;
+            self.write_seconds += started.elapsed().as_secs_f64();
+            self.write_blocks += 1;
         }
         self.resident_bytes = self.resident_bytes.saturating_sub(resident.block.bytes());
         Ok(())
@@ -290,7 +316,10 @@ where
     pub fn flush(&mut self) -> Result<(), WorkingCacheError> {
         for (key, resident) in &mut self.blocks {
             if resident.dirty {
+                let started = std::time::Instant::now();
                 self.store.store_block(*key, &resident.block)?;
+                self.write_seconds += started.elapsed().as_secs_f64();
+                self.write_blocks += 1;
                 resident.dirty = false;
             }
         }
@@ -306,7 +335,9 @@ where
         active_global_columns: &[usize],
     ) -> Result<u64, WorkingCacheError> {
         self.flush()?;
+        let started = std::time::Instant::now();
         let generation = self.store.compact_level(level, active_global_columns)?;
+        self.compaction_seconds += started.elapsed().as_secs_f64();
         self.blocks.clear();
         self.resident_bytes = 0;
         Ok(generation)

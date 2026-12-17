@@ -67,10 +67,23 @@ trait Hdf5WorkspaceScalar: RlstScalar {
     where
         Self: Sized;
 
+    fn open_checkpoint_workspace(
+        raw: &Path,
+        workspace: &Path,
+        current: &Path,
+        rows: usize,
+        block_columns: usize,
+        budget_bytes: usize,
+    ) -> Result<Self::Workspace, String>
+    where
+        Self: Sized;
+
     fn configure_adaptive(
         workspace: &mut Self::Workspace,
         configuration: Option<AdaptiveWorkspaceConfiguration>,
     );
+
+    fn configure_checkpoint_retention(workspace: &mut Self::Workspace, retention: Option<usize>);
 }
 
 #[cfg(feature = "hdf5-store")]
@@ -95,6 +108,29 @@ impl Hdf5WorkspaceScalar for f64 {
         if let Some(configuration) = configuration {
             workspace.configure_adaptive_memory(configuration);
         }
+    }
+
+    fn configure_checkpoint_retention(workspace: &mut Self::Workspace, retention: Option<usize>) {
+        workspace.set_checkpoint_retention(retention);
+    }
+
+    fn open_checkpoint_workspace(
+        raw: &Path,
+        workspace: &Path,
+        current: &Path,
+        rows: usize,
+        block_columns: usize,
+        budget_bytes: usize,
+    ) -> Result<Self::Workspace, String> {
+        Hdf5SampleWorkspace::open_real_checkpoint(
+            raw,
+            workspace,
+            current,
+            rows,
+            block_columns,
+            budget_bytes,
+        )
+        .map_err(|error| error.to_string())
     }
 }
 
@@ -121,6 +157,29 @@ impl Hdf5WorkspaceScalar for f32 {
             workspace.configure_adaptive_memory(configuration);
         }
     }
+
+    fn configure_checkpoint_retention(workspace: &mut Self::Workspace, retention: Option<usize>) {
+        workspace.set_checkpoint_retention(retention);
+    }
+
+    fn open_checkpoint_workspace(
+        raw: &Path,
+        workspace: &Path,
+        current: &Path,
+        rows: usize,
+        block_columns: usize,
+        budget_bytes: usize,
+    ) -> Result<Self::Workspace, String> {
+        Hdf5SampleWorkspace::open_real_checkpoint(
+            raw,
+            workspace,
+            current,
+            rows,
+            block_columns,
+            budget_bytes,
+        )
+        .map_err(|error| error.to_string())
+    }
 }
 
 #[cfg(feature = "hdf5-store")]
@@ -145,6 +204,29 @@ impl Hdf5WorkspaceScalar for Complex64 {
         if let Some(configuration) = configuration {
             workspace.configure_adaptive_memory(configuration);
         }
+    }
+
+    fn configure_checkpoint_retention(workspace: &mut Self::Workspace, retention: Option<usize>) {
+        workspace.set_checkpoint_retention(retention);
+    }
+
+    fn open_checkpoint_workspace(
+        raw: &Path,
+        workspace: &Path,
+        current: &Path,
+        rows: usize,
+        block_columns: usize,
+        budget_bytes: usize,
+    ) -> Result<Self::Workspace, String> {
+        Hdf5SampleWorkspace::open_complex_checkpoint(
+            raw,
+            workspace,
+            current,
+            rows,
+            block_columns,
+            budget_bytes,
+        )
+        .map_err(|error| error.to_string())
     }
 }
 
@@ -597,6 +679,15 @@ macro_rules! binding {
                         .map_err(|error| error.to_string()),
                 }
             }
+
+            fn save_snapshot(&self, path: &str) -> Result<(), String> {
+                match self {
+                    Self::Sampled(factors) => factors
+                        .save_snapshot(path)
+                        .map_err(|error| error.to_string()),
+                    Self::Dense(_) => Err("factor snapshots are supported only for sampled RSRS".into()),
+                }
+            }
         }
 
         #[pyclass]
@@ -706,11 +797,30 @@ macro_rules! binding {
                 })
             }
 
+            fn load_factor_snapshot_native(&self, path: &str) -> PyResult<$factors> {
+                let factors = SampledMultilevelFactorization::load_snapshot(
+                    path,
+                    self.options.threads.rayon_threads,
+                )
+                .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+                let report_json = serde_json::to_string_pretty(&serde_json::json!({
+                    "backend": "sampled_rsrs_snapshot",
+                    "dimension": self.plan.dimension,
+                    "snapshot_path": path,
+                }))
+                .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+                Ok($factors {
+                    factors: $backend::Sampled(factors),
+                    report_json,
+                })
+            }
+
             #[cfg(all(feature = "hdf5-store", $hdf5))]
             fn factorize_workspace<Workspace>(
                 &self,
                 workspace: &mut Workspace,
                 rows: usize,
+                level_sample_rows: Option<&[usize]>,
             ) -> PyResult<$factors>
             where
                 Workspace: MutableSampleWorkspace<$item>,
@@ -721,6 +831,22 @@ macro_rules! binding {
                 // run and expose the numerical consequences instead of
                 // rejecting the prefix during preflight.
                 let mut plan = self.plan.clone();
+                if let Some(budgets) = level_sample_rows {
+                    if !plan.levels.is_empty() && budgets.len() != plan.levels.len() {
+                        return Err(PyValueError::new_err(format!(
+                            "level_sample_rows has {} entries but the plan has {} levels",
+                            budgets.len(), plan.levels.len()
+                        )));
+                    }
+                    for (level, &budget) in plan.levels.iter_mut().zip(budgets.iter()) {
+                        for batch in &mut level.batches {
+                            for cycle in &mut batch.cycles {
+                                cycle.sample_rows = Some(budget);
+                            }
+                        }
+                    }
+                    plan.required_sample_rows = budgets.iter().copied().max().unwrap_or(0);
+                }
                 if !self.options.sampling.fail_if_insufficient {
                     plan.required_sample_rows = 0;
                 }
@@ -750,6 +876,7 @@ macro_rules! binding {
                     .sampling
                     .rows
                     .unwrap_or(self.plan.required_sample_rows);
+                let selected = if selected == 0 { available } else { selected };
                 if self.options.sampling.fail_if_insufficient
                     && selected < self.plan.required_sample_rows
                 {
@@ -785,6 +912,28 @@ macro_rules! binding {
             #[getter]
             fn required_sample_rows(&self) -> usize {
                 self.plan.required_sample_rows
+            }
+
+            /// Conservative initial sample prefixes for tolerance-selected
+            /// level budgeting. Later levels may request more rows after
+            /// their numerical ranks are known.
+            #[pyo3(signature = (minimum_rank=1))]
+            fn level_sample_rows(&self, minimum_rank: usize) -> Vec<usize> {
+                let budgets = self.plan.level_sample_row_lower_bounds(
+                    self.options.sampling.oversampling,
+                    minimum_rank,
+                );
+                if budgets.is_empty() {
+                    vec![self.plan.required_sample_rows.max(1)]
+                } else {
+                    budgets
+                }
+            }
+
+            #[pyo3(signature = (path))]
+            fn load_factor_snapshot(&self, py: Python<'_>, path: &str) -> PyResult<$factors> {
+                let path = path.to_owned();
+                py.allow_threads(move || self.load_factor_snapshot_native(&path))
             }
 
             #[pyo3(signature = (y_test, y_sketch, z_test=None, z_sketch=None))]
@@ -903,11 +1052,16 @@ macro_rules! binding {
                 })
             }
             #[cfg(all(feature = "hdf5-store", $hdf5))]
-            #[pyo3(signature = (path, quick_validate=true, working_directory=None, memory_budget_bytes=None, block_columns=None))]
+            #[pyo3(signature = (path, quick_validate=true, working_directory=None, memory_budget_bytes=None, block_columns=None, resume_current_path=None, resume_factor_snapshot=None, resume_next_level=None, level_sample_rows=None, checkpoint_retention=None))]
             fn factorize_hdf5(
                 &self, py: Python<'_>, path: &str, quick_validate: bool,
                 working_directory: Option<&str>, memory_budget_bytes: Option<usize>,
                 block_columns: Option<usize>,
+                resume_current_path: Option<&str>,
+                resume_factor_snapshot: Option<&str>,
+                resume_next_level: Option<usize>,
+                level_sample_rows: Option<Vec<usize>>,
+                checkpoint_retention: Option<usize>,
             ) -> PyResult<$factors> {
                 let cache = Hdf5SketchCache::open(path)
                     .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
@@ -920,12 +1074,29 @@ macro_rules! binding {
                 if quick_validate {
                     cache.validate_quick().map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
                 }
-                let rows = self.selected_sample_rows(cache.committed_rows())?;
+                let rows = if let Some(ref budgets) = level_sample_rows {
+                    if budgets.is_empty() || budgets.iter().any(|&value| value == 0) {
+                        return Err(PyValueError::new_err("level_sample_rows must contain positive values"));
+                    }
+                    let rows = budgets.iter().copied().max().unwrap_or(0);
+                    if rows > cache.committed_rows() {
+                        return Err(PyRuntimeError::new_err(format!(
+                            "RSRS level budget requires {rows} sample rows but the cache has {} committed rows",
+                            cache.committed_rows()
+                        )));
+                    }
+                    rows
+                } else {
+                    self.selected_sample_rows(cache.committed_rows())?
+                };
                 drop(cache);
                 let memory_budget_bytes = memory_budget_bytes.unwrap_or(self.options.sampling.workspace_memory_bytes);
                 let block_columns = block_columns.unwrap_or(self.options.sampling.workspace_block_columns);
                 if memory_budget_bytes == 0 || block_columns == 0 {
                     return Err(PyValueError::new_err("memory_budget_bytes and block_columns must be positive"));
+                }
+                if checkpoint_retention == Some(0) {
+                    return Err(PyValueError::new_err("checkpoint_retention must be positive or null"));
                 }
                 let raw_path = std::path::PathBuf::from(path);
                 let cleanup_workspace = working_directory.is_none();
@@ -934,11 +1105,32 @@ macro_rules! binding {
                     std::env::temp_dir().join(format!("rsrs-working-{}-{nonce}", std::process::id()))
                 });
                 py.allow_threads(move || {
-                    let mut workspace = <$item as Hdf5WorkspaceScalar>::create_workspace(
-                        &raw_path, &workspace_path, rows, block_columns, memory_budget_bytes,
-                    ).map_err(PyRuntimeError::new_err)?;
+                    let mut workspace = if let (Some(current), Some(snapshot), Some(next_level)) =
+                        (resume_current_path, resume_factor_snapshot, resume_next_level)
+                    {
+                        std::env::set_var("RSRS_RESUME_FACTOR_SNAPSHOT", snapshot);
+                        std::env::set_var("RSRS_RESUME_NEXT_LEVEL", next_level.to_string());
+                        <$item as Hdf5WorkspaceScalar>::open_checkpoint_workspace(
+                            &raw_path,
+                            &workspace_path,
+                            std::path::Path::new(current),
+                            rows,
+                            block_columns,
+                            memory_budget_bytes,
+                        )
+                    } else {
+                        <$item as Hdf5WorkspaceScalar>::create_workspace(
+                            &raw_path, &workspace_path, rows, block_columns, memory_budget_bytes,
+                        )
+                    }
+                    .map_err(PyRuntimeError::new_err)?;
                     <$item as Hdf5WorkspaceScalar>::configure_adaptive(&mut workspace, self.options.sampling.adaptive_workspace.clone());
-                    let result = self.factorize_workspace(&mut workspace, rows);
+                    <$item as Hdf5WorkspaceScalar>::configure_checkpoint_retention(&mut workspace, checkpoint_retention);
+                    let result = self.factorize_workspace(&mut workspace, rows, level_sample_rows.as_deref());
+                    if resume_factor_snapshot.is_some() {
+                        std::env::remove_var("RSRS_RESUME_FACTOR_SNAPSHOT");
+                        std::env::remove_var("RSRS_RESUME_NEXT_LEVEL");
+                    }
                     drop(workspace);
                     if result.is_ok() && cleanup_workspace {
                         std::fs::remove_dir_all(&workspace_path).map_err(|error| PyRuntimeError::new_err(format!(
@@ -955,6 +1147,13 @@ macro_rules! binding {
             #[getter]
             fn report_json(&self) -> &str {
                 &self.report_json
+            }
+
+            #[pyo3(signature = (path))]
+            fn save_snapshot(&self, path: &str) -> PyResult<()> {
+                self.factors
+                    .save_snapshot(path)
+                    .map_err(PyRuntimeError::new_err)
             }
 
             #[pyo3(signature = (values, transpose=false, adjoint=false, inverse=false))]

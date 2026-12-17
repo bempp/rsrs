@@ -87,6 +87,54 @@ pub struct FactorizationPlan {
 }
 
 impl FactorizationPlan {
+    /// Conservative lower-bound sample prefixes for tolerance-selected runs.
+    /// The bound uses the configured minimum rank; execution may request more
+    /// rows once a larger tolerance-selected rank is observed.
+    pub fn level_sample_row_lower_bounds(
+        &self,
+        oversampling: usize,
+        minimum_rank: usize,
+    ) -> Vec<usize> {
+        let padding = round_up_to_multiple_of_five(oversampling);
+        let mut budgets = self.levels
+            .iter()
+            .map(|level| {
+                level
+                    .batches
+                    .iter()
+                    .flat_map(|batch| batch.cycles.iter())
+                    .map(|cycle| {
+                        cycle.near_indices.len()
+                            + minimum_rank.min(cycle.target_indices.len())
+                            + padding
+                    })
+                    .max()
+                    // Keep the public per-level budget positive even for an
+                    // empty/passive level.  No cycle consumes this prefix,
+                    // but a positive sentinel lets the HDF5 handoff retain
+                    // one uniform budget entry per planned level.
+                    .unwrap_or(1)
+            })
+            .collect::<Vec<_>>();
+        // Historical RSRS first computes one global fixed-rank budget and
+        // caps every per-level request by it.  Without this cap a large
+        // near-field union at an intermediate level can overestimate the
+        // cache even though the historical constant budget is sufficient.
+        if self.required_sample_rows > 0 {
+            for budget in &mut budgets {
+                *budget = (*budget).min(self.required_sample_rows);
+            }
+            // Keep the full global prefix available at one planned level;
+            // this is the historical root/constant-budget floor.
+            if let Some(maximum) = budgets.iter_mut().max() {
+                *maximum = self.required_sample_rows;
+            } else {
+                budgets.push(self.required_sample_rows);
+            }
+        }
+        budgets
+    }
+
     pub fn flatten(&self) -> Vec<Vec<SampledCyclePlan>> {
         self.levels
             .iter()

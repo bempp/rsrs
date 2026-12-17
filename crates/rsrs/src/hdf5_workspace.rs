@@ -4,7 +4,7 @@ use num_complex::Complex64;
 use rlst::{dense::array::DynArray, RlstScalar};
 use rsrs_core::{
     configuration::AdaptiveWorkspaceConfiguration,
-    sample_workspace::{MutableSampleWorkspace, SampleFamily},
+    sample_workspace::{MutableSampleWorkspace, SampleFamily, WorkspaceIoStatistics},
     sampled_id::SampleError,
 };
 use rsrs_samples::{
@@ -52,7 +52,7 @@ where
 {
     fn from_store(store: Hdf5WorkingStore, budget_bytes: usize) -> Result<Self, WorkingCacheError> {
         let rows = store.rows();
-        let dimension = store.active_columns().len();
+        let dimension = store.operator_dimension();
         let block_columns = store.block_columns();
         let has_z = store.has_z();
         let active = ActiveColumnMap::new(store.active_columns().to_vec())?;
@@ -81,6 +81,12 @@ where
 
     pub fn configure_adaptive_memory(&mut self, configuration: AdaptiveWorkspaceConfiguration) {
         self.adaptive = Some(configuration);
+    }
+
+    /// Retain at most this many compact checkpoints. `None` keeps all
+    /// checkpoints; `Some(1)` is the disk-minimising resumable mode.
+    pub fn set_checkpoint_retention(&mut self, retention: Option<usize>) {
+        self.cache.store_mut().set_checkpoint_retention(retention);
     }
 
     fn grouped_columns(&self, global_columns: &[usize]) -> Result<GroupedColumns, SampleError> {
@@ -114,6 +120,29 @@ impl Hdf5SampleWorkspace<f64> {
         }
         Self::from_store(store, budget_bytes)
     }
+
+    pub fn open_real_checkpoint(
+        raw_path: impl AsRef<Path>,
+        workspace: impl AsRef<Path>,
+        current_path: impl AsRef<Path>,
+        rows: usize,
+        block_columns: usize,
+        budget_bytes: usize,
+    ) -> Result<Self, WorkingCacheError> {
+        let store = Hdf5WorkingStore::open_checkpoint(
+            raw_path,
+            workspace,
+            current_path,
+            rows,
+            block_columns,
+        )?;
+        if store.scalar_kind() != ScalarKind::Real64 {
+            return Err(WorkingCacheError::InvalidBlock(
+                "real workspace requested for a complex checkpoint".into(),
+            ));
+        }
+        Self::from_store(store, budget_bytes)
+    }
 }
 
 impl Hdf5SampleWorkspace<Complex64> {
@@ -132,6 +161,29 @@ impl Hdf5SampleWorkspace<Complex64> {
         }
         Self::from_store(store, budget_bytes)
     }
+
+    pub fn open_complex_checkpoint(
+        raw_path: impl AsRef<Path>,
+        workspace: impl AsRef<Path>,
+        current_path: impl AsRef<Path>,
+        rows: usize,
+        block_columns: usize,
+        budget_bytes: usize,
+    ) -> Result<Self, WorkingCacheError> {
+        let store = Hdf5WorkingStore::open_checkpoint(
+            raw_path,
+            workspace,
+            current_path,
+            rows,
+            block_columns,
+        )?;
+        if store.scalar_kind() != ScalarKind::Complex64 {
+            return Err(WorkingCacheError::InvalidBlock(
+                "complex workspace requested for a real checkpoint".into(),
+            ));
+        }
+        Self::from_store(store, budget_bytes)
+    }
 }
 
 impl<Item> MutableSampleWorkspace<Item> for Hdf5SampleWorkspace<Item>
@@ -141,6 +193,18 @@ where
 {
     fn rows(&self) -> usize {
         self.rows
+    }
+
+    fn io_statistics(&self) -> WorkspaceIoStatistics {
+        let (read_seconds, write_seconds, compaction_seconds, read_blocks, write_blocks) =
+            self.cache.io_statistics();
+        WorkspaceIoStatistics {
+            read_seconds,
+            write_seconds,
+            compaction_seconds,
+            read_blocks,
+            write_blocks,
+        }
     }
     fn dimension(&self) -> usize {
         self.dimension

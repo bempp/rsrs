@@ -1,7 +1,8 @@
 use crate::{
     diagonal_block::SquareBlock,
     elementary_factor::{
-        commit_left_update, commit_right_update, FactorMode, IndexedLeftUpdate, IndexedRightUpdate,
+        commit_left_update, commit_right_update, ElementaryFactorSnapshot, FactorMode,
+        IndexedLeftUpdate, IndexedRightUpdate,
     },
 };
 use rlst::{base_types::RlstResult, dense::array::DynArray, dot_blas, EvaluateArray, Gemm, Lapack};
@@ -20,6 +21,50 @@ pub struct ComposedElementaryFactor<Item: Lapack> {
 }
 
 impl<Item: Lapack + Gemm> ComposedElementaryFactor<Item> {
+    /// Serialize the effective update rather than RLST's internal LU layout.
+    /// This is numerically equivalent and makes checkpoints independent of
+    /// the allocator and LAPACK factor storage.
+    pub(crate) fn snapshot(&self) -> Result<ElementaryFactorSnapshot<Item>, String> {
+        let update = self
+            .materialize_update()
+            .map_err(|error| error.to_string())?;
+        Ok(ElementaryFactorSnapshot {
+            version: 1,
+            dimension: self.dimension,
+            source_indices: self.source_indices.clone(),
+            target_indices: self.target_indices.clone(),
+            rows: update.shape()[0],
+            columns: update.shape()[1],
+            update: update
+                .data()
+                .expect("owned factor updates are contiguous")
+                .to_vec(),
+        })
+    }
+
+    pub(crate) fn from_snapshot(snapshot: ElementaryFactorSnapshot<Item>) -> Result<Self, String> {
+        if snapshot.version != 1 {
+            return Err(format!(
+                "unsupported composed factor version {}",
+                snapshot.version
+            ));
+        }
+        if snapshot.update.len() != snapshot.rows.saturating_mul(snapshot.columns) {
+            return Err("composed factor snapshot payload has invalid length".into());
+        }
+        let mut update = DynArray::<Item, 2>::from_shape([snapshot.rows, snapshot.columns]);
+        update
+            .data_mut()
+            .expect("owned factor updates are contiguous")
+            .copy_from_slice(&snapshot.update);
+        Self::from_materialized_update(
+            snapshot.dimension,
+            snapshot.source_indices,
+            snapshot.target_indices,
+            update,
+        )
+    }
+
     pub fn new(
         dimension: usize,
         source_indices: Vec<usize>,
@@ -419,6 +464,30 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn materialized_composed_snapshot_round_trip() {
+        let mut pivot = DynArray::<f64, 2>::from_shape([2, 2]);
+        pivot[[0, 0]] = 2.0;
+        pivot[[0, 1]] = 0.25;
+        pivot[[1, 0]] = -0.5;
+        pivot[[1, 1]] = 1.5;
+        let mut rectangular = DynArray::<f64, 2>::from_shape([2, 1]);
+        rectangular[[0, 0]] = 0.4;
+        rectangular[[1, 0]] = -0.2;
+        let factor = ComposedElementaryFactor::new(
+            4,
+            vec![0],
+            vec![2, 3],
+            SquareBlock::lu(&pivot).unwrap(),
+            rectangular,
+        )
+        .unwrap();
+        let restored = ComposedElementaryFactor::from_snapshot(factor.snapshot().unwrap()).unwrap();
+        let original = factor.materialize_update().unwrap();
+        let recovered = restored.materialize_update().unwrap();
+        assert_eq!(original.data().unwrap(), recovered.data().unwrap());
     }
 
     #[test]

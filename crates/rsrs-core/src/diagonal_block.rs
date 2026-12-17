@@ -10,6 +10,7 @@ use rlst::{
     dense::{array::DynArray, linalg::lapack::lu::SquareLuFactors},
     Inverse, Lapack, Lu,
 };
+use serde::{Deserialize, Serialize};
 
 /// Storage used for a nonsingular square RSRS diagonal block.
 pub enum SquareBlock<Item: Lapack> {
@@ -28,7 +29,76 @@ pub enum SquareBlock<Item: Lapack> {
     },
 }
 
+/// Stable checkpoint representation of a square diagonal block.  LU and
+/// LUHybrid storage are materialized deliberately: LAPACK pivot layouts are
+/// implementation details and should not leak into the checkpoint format.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct SquareBlockSnapshot<Item> {
+    pub(crate) version: u32,
+    pub(crate) dimension: usize,
+    pub(crate) matrix: Vec<Item>,
+    pub(crate) inverse: Vec<Item>,
+}
+
 impl<Item: Lapack> SquareBlock<Item> {
+    pub(crate) fn snapshot(&self) -> Result<SquareBlockSnapshot<Item>, String> {
+        let dimension = self.dimension();
+        let mut matrix = DynArray::<Item, 2>::from_shape([dimension, dimension]);
+        let mut inverse = DynArray::<Item, 2>::from_shape([dimension, dimension]);
+        for index in 0..dimension {
+            matrix[[index, index]] = Item::one();
+            inverse[[index, index]] = Item::one();
+        }
+        self.apply_left_in_place(
+            &mut matrix,
+            crate::elementary_factor::FactorMode::NoTrans,
+            false,
+        )
+        .map_err(|error| error.to_string())?;
+        self.apply_left_in_place(
+            &mut inverse,
+            crate::elementary_factor::FactorMode::NoTrans,
+            true,
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(SquareBlockSnapshot {
+            version: 1,
+            dimension,
+            matrix: matrix
+                .data()
+                .expect("owned diagonal blocks are contiguous")
+                .to_vec(),
+            inverse: inverse
+                .data()
+                .expect("owned diagonal blocks are contiguous")
+                .to_vec(),
+        })
+    }
+
+    pub(crate) fn from_snapshot(snapshot: SquareBlockSnapshot<Item>) -> Result<Self, String> {
+        if snapshot.version != 1 {
+            return Err(format!(
+                "unsupported square block version {}",
+                snapshot.version
+            ));
+        }
+        let expected = snapshot.dimension.saturating_mul(snapshot.dimension);
+        if snapshot.matrix.len() != expected || snapshot.inverse.len() != expected {
+            return Err("square block snapshot payload has invalid length".into());
+        }
+        let mut matrix = DynArray::<Item, 2>::from_shape([snapshot.dimension, snapshot.dimension]);
+        let mut inverse = DynArray::<Item, 2>::from_shape([snapshot.dimension, snapshot.dimension]);
+        matrix
+            .data_mut()
+            .expect("owned diagonal blocks are contiguous")
+            .copy_from_slice(&snapshot.matrix);
+        inverse
+            .data_mut()
+            .expect("owned diagonal blocks are contiguous")
+            .copy_from_slice(&snapshot.inverse);
+        Self::dense(matrix, inverse)
+    }
+
     pub fn from_pivot_method(
         matrix: &DynArray<Item, 2>,
         method: PivotMethod,
@@ -232,6 +302,15 @@ pub struct IndexedDiagonalBlock<Item: Lapack> {
     block: SquareBlock<Item>,
 }
 
+/// Stable checkpoint representation for an indexed diagonal block.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct IndexedDiagonalBlockSnapshot<Item> {
+    pub(crate) version: u32,
+    pub(crate) ambient_dimension: usize,
+    pub(crate) indices: Vec<usize>,
+    pub(crate) block: SquareBlockSnapshot<Item>,
+}
+
 impl<Item: Lapack> IndexedDiagonalBlock<Item> {
     pub fn new(
         ambient_dimension: usize,
@@ -255,6 +334,31 @@ impl<Item: Lapack> IndexedDiagonalBlock<Item> {
             indices,
             block,
         })
+    }
+
+    pub(crate) fn snapshot(&self) -> Result<IndexedDiagonalBlockSnapshot<Item>, String> {
+        Ok(IndexedDiagonalBlockSnapshot {
+            version: 1,
+            ambient_dimension: self.ambient_dimension,
+            indices: self.indices.clone(),
+            block: self.block.snapshot()?,
+        })
+    }
+
+    pub(crate) fn from_snapshot(
+        snapshot: IndexedDiagonalBlockSnapshot<Item>,
+    ) -> Result<Self, String> {
+        if snapshot.version != 1 {
+            return Err(format!(
+                "unsupported indexed diagonal block version {}",
+                snapshot.version
+            ));
+        }
+        Self::new(
+            snapshot.ambient_dimension,
+            snapshot.indices,
+            SquareBlock::from_snapshot(snapshot.block)?,
+        )
     }
 
     pub fn apply_left_in_place(
@@ -528,5 +632,46 @@ mod tests {
         assert_eq!(target[[2, 0]], 3.0);
         assert_eq!(target[[3, 0]], 4.0);
         assert_eq!(target[[4, 0]], 15.0);
+    }
+
+    #[test]
+    fn indexed_block_snapshot_round_trip() {
+        let mut matrix = DynArray::<c64, 2>::from_shape([2, 2]);
+        matrix[[0, 0]] = c64::new(2.0, 0.2);
+        matrix[[0, 1]] = c64::new(-0.3, 0.1);
+        matrix[[1, 0]] = c64::new(0.4, -0.2);
+        matrix[[1, 1]] = c64::new(1.5, 0.3);
+        let block = IndexedDiagonalBlock::new(
+            7,
+            vec![1, 5],
+            SquareBlock::lu_hybrid_shifted(&matrix, 0.1).unwrap(),
+        )
+        .unwrap();
+        let restored = IndexedDiagonalBlock::from_snapshot(block.snapshot().unwrap()).unwrap();
+        let mut original_target = DynArray::<c64, 2>::from_shape([7, 2]);
+        for row in 0..7 {
+            for column in 0..2 {
+                original_target[[row, column]] = c64::new(
+                    (row + column + 1) as f64 / 5.0,
+                    (2 * row + column) as f64 / 11.0,
+                );
+            }
+        }
+        let mut restored_target = DynArray::<c64, 2>::new_from(&original_target);
+        block
+            .apply_left_in_place(&mut original_target, FactorMode::NoTrans, false)
+            .unwrap();
+        restored
+            .apply_left_in_place(&mut restored_target, FactorMode::NoTrans, false)
+            .unwrap();
+        for row in 0..7 {
+            for column in 0..2 {
+                assert!(
+                    RlstScalar::abs(
+                        original_target[[row, column]] - restored_target[[row, column]]
+                    ) < 1.0e-12
+                );
+            }
+        }
     }
 }

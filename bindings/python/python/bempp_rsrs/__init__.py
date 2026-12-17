@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Any, Mapping
 
 import numpy as np
@@ -193,6 +194,10 @@ class _Factors:
     def dtype(self) -> np.dtype:
         return self._dtype
 
+    def save_snapshot(self, path: str | Path) -> None:
+        """Atomically save the native sampled-RSRS factor collection."""
+        self._native.save_snapshot(str(path))
+
     def matmat(self, values: Any, **kwargs: Any) -> Any:
         # This limit applies only while native RSRS/RLST kernels run. Python
         # target operators and FMMs used before or after this call retain their
@@ -313,6 +318,13 @@ class _Session:
     def required_sample_rows(self) -> int:
         return self._native.required_sample_rows
 
+    def level_sample_rows(self, minimum_rank: int = 1) -> list[int]:
+        """Return the native planner's sample budget for each tree level."""
+        method = getattr(self._native, "level_sample_rows", None)
+        if method is None:
+            raise RuntimeError("the installed RSRS extension lacks the native per-level sample API")
+        return [int(value) for value in method(int(minimum_rank))]
+
     def factorize(self, *args: Any, **kwargs: Any) -> _Factors:
         with threadpool_limits(limits=self._blas_threads, user_api="blas"):
             native = self._native.factorize(*args, **kwargs)
@@ -347,6 +359,12 @@ class _Session:
             )
         with threadpool_limits(limits=self._blas_threads, user_api="blas"):
             native = self._native.factorize_hdf5(*args, **kwargs)
+        return self._factors_type(native, self._blas_threads, self._dtype)
+
+    def load_factor_snapshot(self, path: str | Path) -> _Factors:
+        """Restore a previously saved sampled-RSRS factor collection."""
+        with threadpool_limits(limits=self._blas_threads, user_api="blas"):
+            native = self._native.load_factor_snapshot(str(path))
         return self._factors_type(native, self._blas_threads, self._dtype)
 
 

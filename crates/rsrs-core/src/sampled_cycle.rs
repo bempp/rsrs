@@ -4,7 +4,10 @@ use crate::{
     composed_factor::ComposedElementaryFactor,
     configuration::{MatrixSymmetry, PivotMethod},
     diagonal_block::SquareBlock,
-    elementary_factor::{ElementaryFactor, FactorMode, IndexedLeftUpdate, IndexedRightUpdate},
+    elementary_factor::{
+        ElementaryFactor, ElementaryFactorSnapshot, FactorMode, IndexedLeftUpdate,
+        IndexedRightUpdate,
+    },
     interpolative_decomposition::{IdMethod, IdRankSelection},
     regularized_least_squares::{
         Regularization, RegularizedLeastSquaresMethod, RegularizedLeastSquaresWorkspace,
@@ -25,6 +28,7 @@ use rlst::{
     dense::{array::DynArray, linalg::lapack::interpolative_decomposition::MatrixId},
     Gemm, HermitianRankK, Lapack,
 };
+use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, error::Error, fmt};
 
 #[derive(Debug)]
@@ -73,6 +77,25 @@ pub struct SampledSkeletonizationCycle<Item: MatrixId + Lapack> {
     lower_factor: Option<ElementaryFactor<Item>>,
     upper_factor: ComposedElementaryFactor<Item>,
     symmetry: MatrixSymmetry,
+}
+
+/// Portable checkpoint representation of a completed sampled cycle. The
+/// factor payloads use their effective updates, so restoring does not depend
+/// on LAPACK pivot storage or allocator internals.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct SampledSkeletonizationCycleSnapshot<Item> {
+    pub(crate) version: u32,
+    pub(crate) dimension: usize,
+    pub(crate) skeleton_indices: Vec<usize>,
+    pub(crate) redundant_indices: Vec<usize>,
+    pub(crate) remaining_indices: Vec<usize>,
+    pub(crate) diagonal_rows: usize,
+    pub(crate) diagonal_columns: usize,
+    pub(crate) diagonal_block: Vec<Item>,
+    pub(crate) id_factor: ElementaryFactorSnapshot<Item>,
+    pub(crate) lower_factor: Option<ElementaryFactorSnapshot<Item>>,
+    pub(crate) upper_factor: ElementaryFactorSnapshot<Item>,
+    pub(crate) symmetry: MatrixSymmetry,
 }
 
 /// ID stage of one sampled cycle. Historical RSRS commits every ID in a
@@ -181,6 +204,77 @@ impl<Item: MatrixId + Lapack + Gemm + HermitianRankK> SampledSkeletonizationCycl
 where
     Item::Real: Into<Item>,
 {
+    pub(crate) fn snapshot(&self) -> SampledSkeletonizationCycleSnapshot<Item> {
+        SampledSkeletonizationCycleSnapshot {
+            version: 1,
+            dimension: self.dimension,
+            skeleton_indices: self.skeleton_indices.clone(),
+            redundant_indices: self.redundant_indices.clone(),
+            remaining_indices: self.remaining_indices.clone(),
+            diagonal_rows: self.diagonal_block.shape()[0],
+            diagonal_columns: self.diagonal_block.shape()[1],
+            diagonal_block: self
+                .diagonal_block
+                .data()
+                .expect("owned diagonal blocks are contiguous")
+                .to_vec(),
+            id_factor: self.id_factor.snapshot(),
+            lower_factor: self.lower_factor.as_ref().map(ElementaryFactor::snapshot),
+            upper_factor: self
+                .upper_factor
+                .snapshot()
+                .expect("factor update is valid"),
+            symmetry: self.symmetry,
+        }
+    }
+
+    pub(crate) fn from_snapshot(
+        snapshot: SampledSkeletonizationCycleSnapshot<Item>,
+    ) -> Result<Self, SampledCycleError> {
+        if snapshot.version != 1 {
+            return Err(SampledCycleError::InvalidPlan(format!(
+                "unsupported sampled cycle version {}",
+                snapshot.version
+            )));
+        }
+        if snapshot.diagonal_block.len()
+            != snapshot
+                .diagonal_rows
+                .saturating_mul(snapshot.diagonal_columns)
+            || snapshot.diagonal_rows != snapshot.diagonal_columns
+        {
+            return Err(SampledCycleError::InvalidPlan(
+                "sampled cycle diagonal payload has invalid shape".into(),
+            ));
+        }
+        let mut diagonal_block =
+            DynArray::<Item, 2>::from_shape([snapshot.diagonal_rows, snapshot.diagonal_columns]);
+        diagonal_block
+            .data_mut()
+            .expect("owned diagonal blocks are contiguous")
+            .copy_from_slice(&snapshot.diagonal_block);
+        let id_factor = ElementaryFactor::from_snapshot(snapshot.id_factor)
+            .map_err(SampledCycleError::InvalidPlan)?;
+        let lower_factor = snapshot
+            .lower_factor
+            .map(ElementaryFactor::from_snapshot)
+            .transpose()
+            .map_err(SampledCycleError::InvalidPlan)?;
+        let upper_factor = ComposedElementaryFactor::from_snapshot(snapshot.upper_factor)
+            .map_err(SampledCycleError::InvalidPlan)?;
+        Ok(Self {
+            dimension: snapshot.dimension,
+            skeleton_indices: snapshot.skeleton_indices,
+            redundant_indices: snapshot.redundant_indices,
+            remaining_indices: snapshot.remaining_indices,
+            diagonal_block,
+            id_factor,
+            lower_factor,
+            upper_factor,
+            symmetry: snapshot.symmetry,
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn prepare_ranked_with_options<Provider: SampleProvider<Item>>(
         provider: &Provider,
@@ -1213,7 +1307,18 @@ mod tests {
                 MatrixSymmetry::General,
             )
             .unwrap();
+            let restored = SampledSkeletonizationCycle::from_snapshot(sampled.snapshot()).unwrap();
             let sampled_transformed = sampled.transform_dense(&matrix).unwrap();
+            let restored_transformed = restored.transform_dense(&matrix).unwrap();
+            for row in 0..n {
+                for column in 0..n {
+                    assert!(
+                        (sampled_transformed[[row, column]] - restored_transformed[[row, column]])
+                            .norm()
+                            < 3.0e-10
+                    );
+                }
+            }
             let mut updated_samples = provider.read_block(0, n).unwrap();
             sampled.update_samples(&mut updated_samples).unwrap();
             for sample in 0..n {

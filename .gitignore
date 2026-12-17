@@ -16,6 +16,8 @@ Cargo.lock
 *.txt
 
 *.json
+**/__pycache__/
+*.so
 
 *.png
 

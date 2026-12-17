@@ -16,6 +16,7 @@ pub mod sampled_id;
 pub mod sampled_multilevel;
 pub mod sampled_options;
 pub mod scheduling;
+pub mod streaming;
 
 extern crate blas_src;
 extern crate lapack_src;

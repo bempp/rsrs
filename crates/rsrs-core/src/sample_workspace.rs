@@ -24,6 +24,18 @@ pub struct WorkspaceMemoryState {
     pub estimated_next_batch_bytes: u64,
 }
 
+/// I/O performed by a mutable sample workspace. In-memory workspaces report
+/// zeros; disk-backed workspaces use this to separate storage overhead from
+/// numerical factorization time.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct WorkspaceIoStatistics {
+    pub read_seconds: f64,
+    pub write_seconds: f64,
+    pub compaction_seconds: f64,
+    pub read_blocks: usize,
+    pub write_blocks: usize,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SampleFamily {
     YTest,
@@ -84,6 +96,10 @@ pub trait MutableSampleWorkspace<Item: RlstScalar> {
         self.resident_bytes()
     }
 
+    fn io_statistics(&self) -> WorkspaceIoStatistics {
+        WorkspaceIoStatistics::default()
+    }
+
     fn release_resident(&mut self) -> Result<(), SampleError> {
         Ok(())
     }
@@ -131,12 +147,30 @@ pub trait MutableSampleWorkspace<Item: RlstScalar> {
 
 pub struct InMemorySampleWorkspace<Item: RlstScalar> {
     block: SampleBlock<Item>,
+    operator_dimension: usize,
+    /// Global operator columns retained by the compact resident matrices.
+    /// RSRS continues to address columns globally; this map translates them
+    /// to the compact local arrays after each level.
+    active_columns: Vec<usize>,
+    global_to_local: HashMap<usize, usize>,
 }
 
 impl<Item: RlstScalar> InMemorySampleWorkspace<Item> {
     pub fn new(block: SampleBlock<Item>) -> Result<Self, SampleError> {
         block.validate()?;
-        Ok(Self { block })
+        let operator_dimension = block.dimension();
+        let active_columns = (0..operator_dimension).collect::<Vec<_>>();
+        let global_to_local = active_columns
+            .iter()
+            .enumerate()
+            .map(|(local, &global)| (global, local))
+            .collect();
+        Ok(Self {
+            block,
+            operator_dimension,
+            active_columns,
+            global_to_local,
+        })
     }
 
     pub fn block(&self) -> &SampleBlock<Item> {
@@ -168,6 +202,28 @@ impl<Item: RlstScalar> InMemorySampleWorkspace<Item> {
             }),
         }
     }
+
+    fn local_column(&self, global: usize) -> Result<usize, SampleError> {
+        self.global_to_local.get(&global).copied().ok_or_else(|| {
+            SampleError::InvalidShape(format!(
+                "global sample column {global} is not active in the in-memory workspace"
+            ))
+        })
+    }
+
+    fn compact_array(
+        source: &DynArray<Item, 2>,
+        active_local: &[usize],
+    ) -> DynArray<Item, 2> {
+        let rows = source.shape()[0];
+        let mut compact = DynArray::<Item, 2>::from_shape([rows, active_local.len()]);
+        for row in 0..rows {
+            for (local, &old_local) in active_local.iter().enumerate() {
+                compact[[row, local]] = source[[row, old_local]];
+            }
+        }
+        compact
+    }
 }
 
 impl<Item: RlstScalar> MutableSampleWorkspace<Item> for InMemorySampleWorkspace<Item> {
@@ -175,7 +231,7 @@ impl<Item: RlstScalar> MutableSampleWorkspace<Item> for InMemorySampleWorkspace<
         self.block.rows()
     }
     fn dimension(&self) -> usize {
-        self.block.dimension()
+        self.operator_dimension
     }
     fn has_z(&self) -> bool {
         self.block.has_z()
@@ -188,11 +244,7 @@ impl<Item: RlstScalar> MutableSampleWorkspace<Item> for InMemorySampleWorkspace<
         global_columns: &[usize],
     ) -> Result<DynArray<Item, 2>, SampleError> {
         let source = self.family(family)?;
-        if rows > source.shape()[0]
-            || global_columns
-                .iter()
-                .any(|&column| column >= source.shape()[1])
-        {
+        if rows > source.shape()[0] {
             return Err(SampleError::InvalidShape(
                 "sample workspace read is outside the resident matrix".into(),
             ));
@@ -200,7 +252,7 @@ impl<Item: RlstScalar> MutableSampleWorkspace<Item> for InMemorySampleWorkspace<
         let mut result = DynArray::<Item, 2>::from_shape([rows, global_columns.len()]);
         for row in 0..rows {
             for (local, &global) in global_columns.iter().enumerate() {
-                result[[row, local]] = source[[row, global]];
+                result[[row, local]] = source[[row, self.local_column(global)?]];
             }
         }
         Ok(result)
@@ -220,21 +272,64 @@ impl<Item: RlstScalar> MutableSampleWorkspace<Item> for InMemorySampleWorkspace<
                 global_columns.len()
             )));
         }
+        let local_columns = global_columns
+            .iter()
+            .map(|&global| self.local_column(global))
+            .collect::<Result<Vec<_>, _>>()?;
         let target = self.family_mut(family)?;
-        if rows > target.shape()[0]
-            || global_columns
-                .iter()
-                .any(|&column| column >= target.shape()[1])
-        {
+        if rows > target.shape()[0] {
             return Err(SampleError::InvalidShape(
                 "sample workspace scatter is outside the resident matrix".into(),
             ));
         }
         for row in 0..rows {
-            for (local, &global) in global_columns.iter().enumerate() {
-                target[[row, global]] += values[[row, local]];
+            for (local, &target_local) in local_columns.iter().enumerate() {
+                target[[row, target_local]] += values[[row, local]];
             }
         }
+        Ok(())
+    }
+
+    fn finish_level(
+        &mut self,
+        _level: usize,
+        active_global_columns: &[usize],
+    ) -> Result<(), SampleError> {
+        let active_set = active_global_columns
+            .iter()
+            .copied()
+            .collect::<std::collections::HashSet<_>>();
+        let active_local = self
+            .active_columns
+            .iter()
+            .enumerate()
+            .filter_map(|(local, &global)| active_set.contains(&global).then_some(local))
+            .collect::<Vec<_>>();
+        if active_local.len() != active_set.len() {
+            return Err(SampleError::InvalidShape(
+                "in-memory compaction requested an unknown or duplicate active column".into(),
+            ));
+        }
+        self.block.y_test = Self::compact_array(&self.block.y_test, &active_local);
+        self.block.y_sketch = Self::compact_array(&self.block.y_sketch, &active_local);
+        if let Some(array) = self.block.z_test.take() {
+            self.block.z_test = Some(Self::compact_array(&array, &active_local));
+        }
+        if let Some(array) = self.block.z_sketch.take() {
+            self.block.z_sketch = Some(Self::compact_array(&array, &active_local));
+        }
+        self.active_columns = self
+            .active_columns
+            .iter()
+            .copied()
+            .filter(|global| active_set.contains(global))
+            .collect();
+        self.global_to_local = self
+            .active_columns
+            .iter()
+            .enumerate()
+            .map(|(local, &global)| (global, local))
+            .collect();
         Ok(())
     }
 
