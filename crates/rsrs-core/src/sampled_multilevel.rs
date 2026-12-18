@@ -200,6 +200,12 @@ pub(crate) struct SampledMultilevelFactorizationSnapshot<Item> {
     pub(crate) diagonal: Vec<IndexedDiagonalBlockSnapshot<Item>>,
 }
 
+type RestoredSampledParts<Item> = (
+    Vec<ExecutedSampledCycle<Item>>,
+    Vec<bool>,
+    Vec<IndexedDiagonalBlock<Item>>,
+);
+
 /// Multilevel sampled RSRS. Only O(s n) test/sketch storage is retained; the
 /// dense operator is never materialized.
 pub struct SampledMultilevelFactorization<Item: MatrixId + Lapack> {
@@ -471,14 +477,7 @@ where
 
     fn restore_snapshot_parts(
         snapshot: SampledMultilevelFactorizationSnapshot<Item>,
-    ) -> Result<
-        (
-            Vec<ExecutedSampledCycle<Item>>,
-            Vec<bool>,
-            Vec<IndexedDiagonalBlock<Item>>,
-        ),
-        SampledCycleError,
-    > {
+    ) -> Result<RestoredSampledParts<Item>, SampledCycleError> {
         if snapshot.version != 1 {
             return Err(SampledCycleError::InvalidPlan(format!(
                 "unsupported sampled factorization version {}",
