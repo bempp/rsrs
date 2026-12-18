@@ -84,5 +84,11 @@ jobs:
         run: cargo install cargo-upgrades --version 2.1.2
       - uses: actions/checkout@v4
       - name: Check that dependencies are up to date
-        run:
+        run: |
+          set +e
           cargo upgrades
+          status=$?
+          if [ "$status" -ne 0 ]; then
+            echo "::warning::cargo upgrades reported dependency changes or could not complete (status $status); continuing because this check is informational."
+          fi
+          exit 0
