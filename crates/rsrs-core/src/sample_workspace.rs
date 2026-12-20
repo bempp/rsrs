@@ -47,6 +47,22 @@ pub enum SampleFamily {
 /// Mutable storage contract required by production sampled factorization.
 pub trait MutableSampleWorkspace<Item: RlstScalar> {
     fn rows(&self) -> usize;
+    fn materialized_rows(&self) -> usize {
+        self.rows()
+    }
+    fn available_rows(&self) -> usize {
+        self.rows()
+    }
+
+    /// Materialize a level prefix. A lazy store replays only newly activated
+    /// raw rows; eager stores already carry all transformed rows.
+    fn activate_prefix<F>(&mut self, _requested: usize, _replay: F) -> Result<(), SampleError>
+    where
+        Self: Sized,
+        F: FnOnce(&mut Self) -> Result<(), SampleError>,
+    {
+        Ok(())
+    }
     fn dimension(&self) -> usize;
     fn has_z(&self) -> bool;
 
@@ -79,6 +95,42 @@ pub trait MutableSampleWorkspace<Item: RlstScalar> {
         values: &DynArray<Item, 2>,
     ) -> Result<(), SampleError>;
 
+    /// Existing external workspaces can continue to serve prefix-only reads and writes.
+    fn supports_row_windows(&self) -> bool {
+        false
+    }
+
+    fn read_family_window(
+        &mut self,
+        family: SampleFamily,
+        start: usize,
+        rows: usize,
+        columns: &[usize],
+    ) -> Result<DynArray<Item, 2>, SampleError> {
+        if start != 0 {
+            return Err(SampleError::InvalidShape(
+                "workspace requires a row prefix".into(),
+            ));
+        }
+        self.read_family_columns(family, rows, columns)
+    }
+
+    fn add_family_window(
+        &mut self,
+        family: SampleFamily,
+        start: usize,
+        rows: usize,
+        columns: &[usize],
+        values: &DynArray<Item, 2>,
+    ) -> Result<(), SampleError> {
+        if start != 0 {
+            return Err(SampleError::InvalidShape(
+                "workspace requires a row prefix".into(),
+            ));
+        }
+        self.add_family_columns(family, rows, columns, values)
+    }
+
     /// Publish a self-contained compact checkpoint and release resident
     /// blocks. In-memory workspaces intentionally keep their original layout.
     fn finish_level(
@@ -86,6 +138,16 @@ pub trait MutableSampleWorkspace<Item: RlstScalar> {
         _level: usize,
         _active_global_columns: &[usize],
     ) -> Result<(), SampleError> {
+        Ok(())
+    }
+
+    /// Generation of the last published working checkpoint, if this workspace persists one.
+    fn checkpoint_generation(&self) -> Option<u64> {
+        None
+    }
+
+    /// Release superseded checkpoints after the level's factor and metadata writes succeed.
+    fn level_committed(&mut self) -> Result<(), SampleError> {
         Ok(())
     }
 
@@ -234,14 +296,28 @@ impl<Item: RlstScalar> MutableSampleWorkspace<Item> for InMemorySampleWorkspace<
         self.block.has_z()
     }
 
+    fn supports_row_windows(&self) -> bool {
+        true
+    }
+
     fn read_family_columns(
         &mut self,
         family: SampleFamily,
         rows: usize,
         global_columns: &[usize],
     ) -> Result<DynArray<Item, 2>, SampleError> {
+        self.read_family_window(family, 0, rows, global_columns)
+    }
+
+    fn read_family_window(
+        &mut self,
+        family: SampleFamily,
+        start: usize,
+        rows: usize,
+        global_columns: &[usize],
+    ) -> Result<DynArray<Item, 2>, SampleError> {
         let source = self.family(family)?;
-        if rows > source.shape()[0] {
+        if start > source.shape()[0] || rows > source.shape()[0] - start {
             return Err(SampleError::InvalidShape(
                 "sample workspace read is outside the resident matrix".into(),
             ));
@@ -249,7 +325,7 @@ impl<Item: RlstScalar> MutableSampleWorkspace<Item> for InMemorySampleWorkspace<
         let mut result = DynArray::<Item, 2>::from_shape([rows, global_columns.len()]);
         for row in 0..rows {
             for (local, &global) in global_columns.iter().enumerate() {
-                result[[row, local]] = source[[row, self.local_column(global)?]];
+                result[[row, local]] = source[[start + row, self.local_column(global)?]];
             }
         }
         Ok(result)
@@ -258,6 +334,17 @@ impl<Item: RlstScalar> MutableSampleWorkspace<Item> for InMemorySampleWorkspace<
     fn add_family_columns(
         &mut self,
         family: SampleFamily,
+        rows: usize,
+        global_columns: &[usize],
+        values: &DynArray<Item, 2>,
+    ) -> Result<(), SampleError> {
+        self.add_family_window(family, 0, rows, global_columns, values)
+    }
+
+    fn add_family_window(
+        &mut self,
+        family: SampleFamily,
+        start: usize,
         rows: usize,
         global_columns: &[usize],
         values: &DynArray<Item, 2>,
@@ -274,14 +361,14 @@ impl<Item: RlstScalar> MutableSampleWorkspace<Item> for InMemorySampleWorkspace<
             .map(|&global| self.local_column(global))
             .collect::<Result<Vec<_>, _>>()?;
         let target = self.family_mut(family)?;
-        if rows > target.shape()[0] {
+        if start > target.shape()[0] || rows > target.shape()[0] - start {
             return Err(SampleError::InvalidShape(
                 "sample workspace scatter is outside the resident matrix".into(),
             ));
         }
         for row in 0..rows {
             for (local, &target_local) in local_columns.iter().enumerate() {
-                target[[row, target_local]] += values[[row, local]];
+                target[[start + row, target_local]] += values[[row, local]];
             }
         }
         Ok(())

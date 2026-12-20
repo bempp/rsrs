@@ -272,6 +272,9 @@ fn main() {
     };
     println!("nullification={nullification_name}");
     let options = SampledFactorizationOptions {
+        sample_use: rsrs_core::configuration::SampleUse::FullCache,
+        sample_oversampling: 8,
+        fail_if_insufficient: true,
         nullification,
         near_extraction: extraction,
         diagonal_extraction: extraction,

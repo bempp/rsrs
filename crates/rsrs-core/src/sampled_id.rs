@@ -306,7 +306,16 @@ impl<Item: RlstScalar> SampleProvider<Item> for OwnedSampleProvider<Item> {
 pub enum SampleError {
     InvalidShape(String),
     MissingZ,
-    InsufficientRows { requested: usize, available: usize },
+    InsufficientRows {
+        requested: usize,
+        available: usize,
+    },
+    LevelInsufficientRows {
+        level: usize,
+        active_dofs: usize,
+        requested: usize,
+        available: usize,
+    },
     Provider(String),
 }
 
@@ -317,6 +326,9 @@ impl fmt::Display for SampleError {
             Self::MissingZ => {
                 out.write_str("general nonsymmetric RSRS requires Z test and sketch samples")
             }
+            Self::LevelInsufficientRows { level, active_dofs, requested, available } => write!(
+                out, "level={level} active_dofs={active_dofs}: sampled ID needs {requested} rows but the provider has {available}"
+            ),
             Self::InsufficientRows {
                 requested,
                 available,
@@ -664,6 +676,7 @@ where
         &compact_near
     };
     let conjugate_z = provider.z_mode() == ZMode::Adjoint;
+    let nullification_started = std::time::Instant::now();
     let (combined, y_report, z_report) = match nullification {
         NullificationMethod::Projection {
             solver,
@@ -733,6 +746,7 @@ where
             }
         }
     };
+    workspace.last_nullification_seconds = nullification_started.elapsed().as_secs_f64();
     if std::env::var("RSRS_TRACE_CANDIDATES").as_deref() == Ok("1") {
         let mut target_hash = 0xcbf2_9ce4_8422_2325u64;
         for &index in target_indices {
@@ -759,8 +773,10 @@ where
             "trace_candidate target_hash={target_hash:016x} rows={rows} columns={columns} sum_re={sum_re:.16e} sum_im={sum_im:.16e} norm_squared={norm_squared:.16e} weighted_re={weighted_re:.16e}"
         );
     }
+    let id_started = std::time::Instant::now();
     let id = compute_candidate_id(&combined, rank, method, false)
         .map_err(|error| SampleError::Provider(error.to_string()))?;
+    workspace.last_id_seconds = id_started.elapsed().as_secs_f64();
     Ok(SampledIdResult {
         id,
         nullified_panel: combined,

@@ -9,6 +9,7 @@
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
     fs, io,
+    io::{BufReader, BufWriter, Write},
     path::{Path, PathBuf},
 };
 
@@ -32,7 +33,8 @@ pub struct StreamingCheckpoint {
     pub case_fingerprint: String,
     pub dimension: usize,
     pub completed_level: usize,
-    /// First level that must be executed after restoring this checkpoint.
+    /// Zero-based index into the execution plan for the next level.
+    /// completed_level is a tree depth, which decreases as this index increases.
     #[serde(default)]
     pub next_level: usize,
     pub active_columns: Vec<usize>,
@@ -93,12 +95,6 @@ impl StreamingCheckpoint {
                 "checkpoint active column is outside the operator dimension",
             ));
         }
-        if self.next_level < self.completed_level {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "checkpoint next level precedes completed level",
-            ));
-        }
         Ok(())
     }
 }
@@ -132,23 +128,23 @@ impl CheckpointStore {
             fs::create_dir_all(parent)?;
         }
         let temporary = self.path.with_extension("json.tmp");
-        let encoded = serde_json::to_vec_pretty(payload)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-        fs::write(&temporary, encoded)?;
+        {
+            let mut writer = BufWriter::new(fs::File::create(&temporary)?);
+            serde_json::to_writer(&mut writer, payload)?;
+            writer.flush()?;
+        }
         fs::rename(temporary, &self.path)
     }
 
     pub fn read(&self) -> io::Result<StreamingCheckpoint> {
-        let encoded = fs::read(&self.path)?;
-        let checkpoint: StreamingCheckpoint = serde_json::from_slice(&encoded)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        let checkpoint: StreamingCheckpoint = self.read_payload()?;
         checkpoint.validate()?;
         Ok(checkpoint)
     }
 
     pub fn read_payload<T: DeserializeOwned>(&self) -> io::Result<T> {
-        let encoded = fs::read(&self.path)?;
-        serde_json::from_slice(&encoded)
+        let reader = BufReader::new(fs::File::open(&self.path)?);
+        serde_json::from_reader(reader)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
     }
 }
@@ -163,7 +159,7 @@ mod tests {
         let store = CheckpointStore::new(directory.path().join("checkpoint.json"));
         let mut checkpoint = StreamingCheckpoint::new(10, "case");
         checkpoint.completed_level = 3;
-        checkpoint.next_level = 4;
+        checkpoint.next_level = 1;
         checkpoint.active_columns = vec![0, 4, 9];
         checkpoint.available_y_rows = 20;
         checkpoint.available_z_rows = 20;
@@ -172,7 +168,7 @@ mod tests {
         store.write(&checkpoint).unwrap();
         let restored = store.read().unwrap();
         assert_eq!(restored.completed_level, 3);
-        assert_eq!(restored.next_level, 4);
+        assert_eq!(restored.next_level, 1);
         assert_eq!(
             restored.factor_snapshot.as_deref(),
             Some("case.level3.factor.json")

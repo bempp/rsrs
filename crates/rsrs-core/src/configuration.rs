@@ -7,6 +7,16 @@ use crate::{
     scheduling::{BatchingStrategy, FixedRankSamplingMode},
 };
 
+/// Whether a factorization consumes the complete selected sample prefix at
+/// every level or applies the smallest safe prefix for each level/cycle.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SampleUse {
+    #[default]
+    FullCache,
+    LevelBudget,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RankSelection {
@@ -197,6 +207,8 @@ impl TreeConfiguration {
 #[serde(default)]
 pub struct SamplingConfiguration {
     pub rows: Option<usize>,
+    /// Python/Rust shared policy for consuming the selected immutable bundle.
+    pub sample_use: SampleUse,
     /// Global floor for the fixed-rank sample budget. If it exceeds the
     /// predicted per-level budget, every cycle uses the same full prefix.
     pub minimum_rows: usize,
@@ -242,6 +254,7 @@ impl Default for SamplingConfiguration {
     fn default() -> Self {
         Self {
             rows: None,
+            sample_use: SampleUse::FullCache,
             minimum_rows: 0,
             oversampling: 8,
             diagonal_oversampling: 16,

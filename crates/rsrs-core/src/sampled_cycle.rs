@@ -160,18 +160,8 @@ impl<Item: MatrixId + Lapack> PreparedSampledCycle<Item> {
         &self.redundant_indices
     }
 
-    pub(crate) fn id_right_source_indices(&self, mode: FactorMode) -> &[usize] {
-        self.id_factor.right_source_indices(mode)
-    }
-
-    pub(crate) fn id_right_update_gathered(
-        &self,
-        gathered: &DynArray<Item, 2>,
-        mode: FactorMode,
-        inverse: bool,
-    ) -> IndexedRightUpdate<Item> {
-        self.id_factor
-            .right_update_gathered(gathered, mode, inverse)
+    pub(crate) fn sample_id_factor(&self) -> &ElementaryFactor<Item> {
+        &self.id_factor
     }
 
     pub fn update_samples_id(
@@ -430,6 +420,7 @@ where
             .collect::<Vec<_>>();
         remaining_indices.sort_unstable();
         remaining_indices.dedup();
+        let extraction_started = std::time::Instant::now();
         let blocks = extract_sampled_near_blocks_with_symmetry_and_workspace(
             provider,
             sample_rows,
@@ -440,6 +431,7 @@ where
             prepared.symmetry,
             workspace,
         )?;
+        workspace.last_block_extraction_seconds = extraction_started.elapsed().as_secs_f64();
         let near_position = positions(near_indices);
         let upper_pivot = select_columns_by_global(
             &blocks.target_by_near,
@@ -593,6 +585,9 @@ where
             rank_selection,
             id_method,
             SampledFactorizationOptions {
+                sample_use: crate::configuration::SampleUse::FullCache,
+                sample_oversampling: 8,
+                fail_if_insufficient: true,
                 nullification: NullificationMethod::Projection {
                     solver: least_squares,
                     regularization,
@@ -931,6 +926,10 @@ where
                 .map_err(|error| SampledCycleError::LinearAlgebra(error.to_string()))?;
         }
         Ok(())
+    }
+
+    pub(crate) fn sample_id_factor(&self) -> &ElementaryFactor<Item> {
+        &self.id_factor
     }
 
     pub(crate) fn id_left_update(
@@ -1283,6 +1282,9 @@ mod tests {
                 IdRankSelection::Fixed(2),
                 IdMethod::Rrqr,
                 SampledFactorizationOptions {
+                    sample_use: crate::configuration::SampleUse::FullCache,
+                    sample_oversampling: 8,
+                    fail_if_insufficient: true,
                     nullification: NullificationMethod::Projection {
                         solver: RegularizedLeastSquaresMethod::Cholesky,
                         regularization,

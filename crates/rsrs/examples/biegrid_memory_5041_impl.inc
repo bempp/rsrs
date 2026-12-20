@@ -129,6 +129,9 @@ fn options(
         regularization,
     };
     SampledFactorizationOptions {
+        sample_use: rsrs::core::configuration::SampleUse::FullCache,
+        sample_oversampling: 8,
+                fail_if_insufficient: true,
         nullification: NullificationMethod::Projection {
             solver: RegularizedLeastSquaresMethod::Cholesky,
             regularization,

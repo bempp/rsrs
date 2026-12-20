@@ -530,8 +530,12 @@ fn color_target_near_cycles(
     batches
 }
 
-fn round_up_to_multiple_of_five(value: usize) -> usize {
+pub fn effective_sample_oversampling(value: usize) -> usize {
     value.saturating_add(4) / 5 * 5
+}
+
+fn round_up_to_multiple_of_five(value: usize) -> usize {
+    effective_sample_oversampling(value)
 }
 
 /// Deterministic greedy coloring of the near-field conflict graph.

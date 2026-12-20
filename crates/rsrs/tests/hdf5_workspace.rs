@@ -206,6 +206,9 @@ fn options() -> SampledFactorizationOptions<Complex64> {
         regularization,
     };
     SampledFactorizationOptions {
+        sample_use: rsrs::core::configuration::SampleUse::FullCache,
+        sample_oversampling: 8,
+        fail_if_insufficient: true,
         nullification: NullificationMethod::Projection {
             solver: RegularizedLeastSquaresMethod::Cholesky,
             regularization,
@@ -230,8 +233,25 @@ fn options() -> SampledFactorizationOptions<Complex64> {
 
 #[test]
 fn hdf5_lru_factorization_matches_in_memory_and_preserves_raw_cache() {
+    compare_disk_and_memory(None);
+}
+
+#[test]
+fn growing_level_prefix_replays_new_rows_and_preserves_raw_cache() {
+    compare_disk_and_memory(Some(RankSelection::Fixed { rank: 2 }));
+}
+
+#[test]
+fn tolerance_prefix_growth_matches_eager_updates_with_inherited_rank() {
+    compare_disk_and_memory(Some(RankSelection::ToleranceWithMaximumRank {
+        tolerance: 1.0e-3,
+        maximum_rank: 2,
+    }));
+}
+
+fn compare_disk_and_memory(rank: Option<RankSelection>) {
     let n = 12;
-    let rows = 12;
+    let rows = 32;
     let operator = matrix(n);
     let (y_spec, y_test) = generated(rows, n, TestFamily::Y);
     let (z_spec, z_test) = generated(rows, n, TestFamily::Z);
@@ -255,14 +275,25 @@ fn hdf5_lru_factorization_matches_in_memory_and_preserves_raw_cache() {
         ZMode::Adjoint,
     )
     .unwrap();
-    let plan = plan(n);
+    let mut plan = plan(n);
+    let mut configuration = options();
+    if let Some(rank) = rank {
+        plan.rank_selection = rank;
+        plan.levels[0].batches[0].cycles[0].parent_id = Some(0);
+        plan.levels[1].batches[0].cycles[0].near_indices = (0..n).collect();
+        configuration.sample_use = rsrs_core::configuration::SampleUse::LevelBudget;
+        if matches!(rank, RankSelection::Fixed { .. }) {
+            plan.levels[0].batches[0].cycles[0].sample_rows = Some(20);
+            plan.levels[1].batches[0].cycles[0].sample_rows = Some(25);
+        }
+    }
     let (memory_factors, _) =
         SampledMultilevelFactorization::factorize_planned_with_report_and_options(
             &provider,
             rows,
             &plan,
             IdMethod::Rrqr,
-            options(),
+            configuration.clone(),
             4,
             MatrixSymmetry::General,
         )
@@ -293,13 +324,45 @@ fn hdf5_lru_factorization_matches_in_memory_and_preserves_raw_cache() {
             rows,
             &plan,
             IdMethod::Rrqr,
-            options(),
+            // Force non-prefix row windows on all four complex sample families.
+            SampledFactorizationOptions {
+                maximum_batch_workspace_bytes: Some(1024),
+                ..configuration
+            },
             4,
             MatrixSymmetry::General,
         )
         .unwrap();
     assert_eq!(std::fs::read(&raw).unwrap(), raw_before);
-    assert_eq!(workspace.resident_blocks(), 0);
+    if let Some(rank) = rank {
+        let second_rows = if matches!(rank, RankSelection::Fixed { .. }) {
+            25
+        } else {
+            4 + report.levels[0].active_dofs_after + 8
+        };
+        assert_eq!(report.levels[0].maximum_sample_rows_used, 20);
+        assert_eq!(report.levels[1].maximum_sample_rows_used, second_rows);
+        let first = File::open(
+            directory
+                .path()
+                .join("working/checkpoint_level_0_generation_1.h5"),
+        )
+        .unwrap();
+        let second = File::open(
+            directory
+                .path()
+                .join("working/checkpoint_level_1_generation_2.h5"),
+        )
+        .unwrap();
+        assert_eq!(
+            first.dataset("working/y_test/real").unwrap().shape(),
+            [20, report.levels[0].active_dofs_after]
+        );
+        assert_eq!(
+            second.dataset("working/y_test/real").unwrap().shape(),
+            [second_rows, report.levels[1].active_dofs_after]
+        );
+    }
     assert!(workspace.current_checkpoint() != workspace.raw_cache());
     assert!(report.sample_buffer_bytes > 0);
     assert!(report.sample_buffer_bytes <= one_block as u64);

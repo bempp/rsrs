@@ -734,6 +734,9 @@ macro_rules! binding {
                     },
                 };
                 SampledFactorizationOptions {
+                    sample_use: self.options.sampling.sample_use,
+                    sample_oversampling: self.options.sampling.oversampling,
+                    fail_if_insufficient: self.options.sampling.fail_if_insufficient,
                     nullification,
                     near_extraction: ExtractionOptions {
                         solver: least_squares(self.options.near_extraction.solver),
@@ -820,7 +823,6 @@ macro_rules! binding {
                 &self,
                 workspace: &mut Workspace,
                 rows: usize,
-                level_sample_rows: Option<&[usize]>,
             ) -> PyResult<$factors>
             where
                 Workspace: MutableSampleWorkspace<$item>,
@@ -831,22 +833,6 @@ macro_rules! binding {
                 // run and expose the numerical consequences instead of
                 // rejecting the prefix during preflight.
                 let mut plan = self.plan.clone();
-                if let Some(budgets) = level_sample_rows {
-                    if !plan.levels.is_empty() && budgets.len() != plan.levels.len() {
-                        return Err(PyValueError::new_err(format!(
-                            "level_sample_rows has {} entries but the plan has {} levels",
-                            budgets.len(), plan.levels.len()
-                        )));
-                    }
-                    for (level, &budget) in plan.levels.iter_mut().zip(budgets.iter()) {
-                        for batch in &mut level.batches {
-                            for cycle in &mut batch.cycles {
-                                cycle.sample_rows = Some(budget);
-                            }
-                        }
-                    }
-                    plan.required_sample_rows = budgets.iter().copied().max().unwrap_or(0);
-                }
                 if !self.options.sampling.fail_if_insufficient {
                     plan.required_sample_rows = 0;
                 }
@@ -871,11 +857,18 @@ macro_rules! binding {
 
             #[cfg(all(feature = "hdf5-store", $hdf5))]
             fn selected_sample_rows(&self, available: usize) -> PyResult<usize> {
-                let selected = self
-                    .options
-                    .sampling
-                    .rows
-                    .unwrap_or(self.plan.required_sample_rows);
+                let selected = self.options.sampling.rows.unwrap_or_else(|| {
+                    match self.options.sampling.sample_use {
+                        rsrs_core::configuration::SampleUse::FullCache => available,
+                        rsrs_core::configuration::SampleUse::LevelBudget => {
+                            if matches!(self.plan.rank_selection, RankSelection::Fixed { .. }) {
+                                self.plan.required_sample_rows
+                            } else {
+                                available
+                            }
+                        }
+                    }
+                });
                 let selected = if selected == 0 { available } else { selected };
                 if self.options.sampling.fail_if_insufficient
                     && selected < self.plan.required_sample_rows
@@ -912,6 +905,30 @@ macro_rules! binding {
             #[getter]
             fn required_sample_rows(&self) -> usize {
                 self.plan.required_sample_rows
+            }
+
+            #[getter]
+            fn initial_sample_rows(&self) -> usize {
+                self.initial_sampling_request().3
+            }
+
+            fn initial_sampling_request(&self) -> (Vec<usize>, Option<usize>, usize, usize) {
+                let levels = self.plan.levels.iter().map(|level| level.level).collect();
+                let dimension = self.plan.dimension;
+                if matches!(self.plan.rank_selection, rsrs_core::configuration::RankSelection::Fixed { .. }) {
+                    return (levels, None, dimension, self.plan.required_sample_rows);
+                }
+                let active = vec![true; dimension];
+                for level in &self.plan.levels {
+                    let rows = level.tolerance_budget(
+                        &active, &Default::default(), self.plan.parent_rank_policy,
+                        self.options.sampling.oversampling,
+                    );
+                    if rows > 0 {
+                        return (levels, Some(level.level), dimension, rows);
+                    }
+                }
+                (levels, None, dimension, dimension)
             }
 
             /// Conservative initial sample prefixes for tolerance-selected
@@ -1052,7 +1069,7 @@ macro_rules! binding {
                 })
             }
             #[cfg(all(feature = "hdf5-store", $hdf5))]
-            #[pyo3(signature = (path, quick_validate=true, working_directory=None, memory_budget_bytes=None, block_columns=None, resume_current_path=None, resume_factor_snapshot=None, resume_next_level=None, level_sample_rows=None, checkpoint_retention=None))]
+            #[pyo3(signature = (path, quick_validate=true, working_directory=None, memory_budget_bytes=None, block_columns=None, resume_current_path=None, resume_factor_snapshot=None, resume_next_level=None, rows=None, checkpoint_retention=None))]
             fn factorize_hdf5(
                 &self, py: Python<'_>, path: &str, quick_validate: bool,
                 working_directory: Option<&str>, memory_budget_bytes: Option<usize>,
@@ -1060,7 +1077,7 @@ macro_rules! binding {
                 resume_current_path: Option<&str>,
                 resume_factor_snapshot: Option<&str>,
                 resume_next_level: Option<usize>,
-                level_sample_rows: Option<Vec<usize>>,
+                rows: Option<usize>,
                 checkpoint_retention: Option<usize>,
             ) -> PyResult<$factors> {
                 let cache = Hdf5SketchCache::open(path)
@@ -1074,18 +1091,26 @@ macro_rules! binding {
                 if quick_validate {
                     cache.validate_quick().map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
                 }
-                let rows = if let Some(ref budgets) = level_sample_rows {
-                    if budgets.is_empty() || budgets.iter().any(|&value| value == 0) {
-                        return Err(PyValueError::new_err("level_sample_rows must contain positive values"));
+                let requested_rows = rows.or(self.options.sampling.rows);
+                let rows = if let Some(selected) = requested_rows {
+                    if selected == 0 {
+                        return Err(PyValueError::new_err("sample rows must be positive"));
                     }
-                    let rows = budgets.iter().copied().max().unwrap_or(0);
-                    if rows > cache.committed_rows() {
+                    if selected > cache.committed_rows() {
                         return Err(PyRuntimeError::new_err(format!(
-                            "RSRS level budget requires {rows} sample rows but the cache has {} committed rows",
+                            "RSRS requires {selected} sample rows but the cache has {} committed rows",
                             cache.committed_rows()
                         )));
                     }
-                    rows
+                    if self.options.sampling.fail_if_insufficient
+                        && selected < self.plan.required_sample_rows
+                    {
+                        return Err(PyRuntimeError::new_err(format!(
+                            "RSRS requires {} sample rows but the cache has {selected} selected rows",
+                            self.plan.required_sample_rows
+                        )));
+                    }
+                    selected
                 } else {
                     self.selected_sample_rows(cache.committed_rows())?
                 };
@@ -1126,7 +1151,7 @@ macro_rules! binding {
                     .map_err(PyRuntimeError::new_err)?;
                     <$item as Hdf5WorkspaceScalar>::configure_adaptive(&mut workspace, self.options.sampling.adaptive_workspace.clone());
                     <$item as Hdf5WorkspaceScalar>::configure_checkpoint_retention(&mut workspace, checkpoint_retention);
-                    let result = self.factorize_workspace(&mut workspace, rows, level_sample_rows.as_deref());
+                    let result = self.factorize_workspace(&mut workspace, rows);
                     if resume_factor_snapshot.is_some() {
                         std::env::remove_var("RSRS_RESUME_FACTOR_SNAPSHOT");
                         std::env::remove_var("RSRS_RESUME_NEXT_LEVEL");

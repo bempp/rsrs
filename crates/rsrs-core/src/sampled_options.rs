@@ -1,6 +1,6 @@
 //! Numerical choices for sample-driven RSRS.
 
-use crate::configuration::{PivotMethod, TileSchedulingPolicy};
+use crate::configuration::{PivotMethod, SampleUse, TileSchedulingPolicy};
 use crate::regularized_least_squares::{Regularization, RegularizedLeastSquaresMethod};
 use rlst::RlstScalar;
 
@@ -32,6 +32,13 @@ pub struct PivotOptions<Real> {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SampledFactorizationOptions<Item: RlstScalar> {
+    /// Shared cache-consumption policy selected by the Python runner.
+    pub sample_use: SampleUse,
+    /// Additive safety padding used by the native per-level budget checks.
+    pub sample_oversampling: usize,
+    /// Whether falling below a native budget is an error or a user-authorized
+    /// capped run whose measured accuracy may be worse.
+    pub fail_if_insufficient: bool,
     pub nullification: NullificationMethod<Item::Real>,
     pub near_extraction: ExtractionOptions<Item::Real>,
     pub diagonal_extraction: ExtractionOptions<Item::Real>,
@@ -44,7 +51,9 @@ pub struct SampledFactorizationOptions<Item: RlstScalar> {
     /// Optional soft cap for the sample matrices in one immutable snapshot.
     /// The effective column limit is derived from the scalar size, sample
     /// rows, and number of Y/Z families, then combined with the explicit
-    /// `snapshot_tile_columns` limit.
+    /// `snapshot_tile_columns` limit. ID and LU sample updates use the same
+    /// budget to size groups of independent cycles and sample row windows.
+    /// This excludes resident factors, the backing cache and library overhead.
     pub maximum_batch_workspace_bytes: Option<usize>,
     /// Scheduling policy for batches that were split into snapshot tiles.
     pub tile_scheduling_policy: TileSchedulingPolicy,

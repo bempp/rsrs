@@ -2,10 +2,13 @@
 
 use crate::{
     configuration::{
-        MatrixSymmetry, ParentRankPolicy, PivotMethod, RankSelection, TileSchedulingPolicy,
+        MatrixSymmetry, ParentRankPolicy, PivotMethod, RankSelection, SampleUse,
+        TileSchedulingPolicy,
     },
     diagonal_block::{IndexedDiagonalBlock, IndexedDiagonalBlockSnapshot, SquareBlock},
-    elementary_factor::{commit_left_update, commit_right_update, FactorMode, IndexedRightUpdate},
+    elementary_factor::{
+        commit_left_update, commit_right_update, ElementaryFactor, FactorMode, IndexedRightUpdate,
+    },
     interpolative_decomposition::IdMethod,
     regularized_least_squares::{
         Regularization, RegularizedLeastSquaresMethod, RegularizedLeastSquaresWorkspace,
@@ -19,8 +22,7 @@ use crate::{
         WorkspaceMemoryState,
     },
     sampled_cycle::{
-        PreparedSampledCycle, SampledCycleError, SampledSkeletonizationCycle,
-        SampledSkeletonizationCycleSnapshot,
+        SampledCycleError, SampledSkeletonizationCycle, SampledSkeletonizationCycleSnapshot,
     },
     sampled_id::{
         extract_sampled_near_blocks, extract_sampled_near_blocks_with_symmetry, SampleBlock,
@@ -148,6 +150,78 @@ fn configured_rank<Item: MatrixId>(
     }
 }
 
+fn active_cycle_sample_budget<Item: MatrixId>(
+    rank_selection: crate::interpolative_decomposition::IdRankSelection<Item::Real>,
+    target_size: usize,
+    near_size: usize,
+    planned_rows: Option<usize>,
+    oversampling: usize,
+) -> usize {
+    let maximum_rank = match rank_selection {
+        crate::interpolative_decomposition::IdRankSelection::Fixed(rank) => rank,
+        crate::interpolative_decomposition::IdRankSelection::ToleranceWithMaximumRank {
+            maximum_rank,
+            ..
+        } => maximum_rank,
+        // An unselected tolerance rank is unknown until this level's ID. Use
+        // its active target size as a safe upper bound; unlike the old Python
+        // planner this is evaluated after prior-level DOFs have been removed.
+        _ => target_size.saturating_sub(1),
+    };
+    let computed = near_size
+        .saturating_add(maximum_rank.min(target_size.saturating_sub(1)))
+        .saturating_add(crate::scheduling::effective_sample_oversampling(
+            oversampling,
+        ));
+    planned_rows.unwrap_or(computed).max(computed)
+}
+
+fn tolerance_level_sample_budget(
+    target_size: usize,
+    near_size: usize,
+    oversampling: usize,
+) -> usize {
+    // Oversampling is an additive row count for both rank policies.
+    target_size
+        .saturating_add(near_size)
+        .saturating_add(oversampling)
+}
+
+impl crate::scheduling::PlannedLevel {
+    /// Maximum eligible box budget with the DOFs active on entry to this level.
+    pub fn tolerance_budget(
+        &self,
+        active: &[bool],
+        inherited: &HashMap<usize, Vec<usize>>,
+        policy: ParentRankPolicy,
+        oversampling: usize,
+    ) -> usize {
+        self.batches
+            .iter()
+            .flat_map(|batch| &batch.cycles)
+            .filter_map(|cycle| {
+                let target = filter_active(&cycle.target_indices, active);
+                let rank = inherited
+                    .get(&cycle.box_id)
+                    .and_then(|ranks| inherited_rank(policy, ranks));
+                if target.len() < 2 || rank.is_some_and(|r| r == 0 || target.len() <= r) {
+                    return None;
+                }
+                let mut near = filter_active(&cycle.near_indices, active);
+                near.extend_from_slice(&target);
+                near.sort_unstable();
+                near.dedup();
+                Some(tolerance_level_sample_budget(
+                    target.len(),
+                    near.len(),
+                    oversampling,
+                ))
+            })
+            .max()
+            .unwrap_or(0)
+    }
+}
+
 fn inherited_rank(policy: ParentRankPolicy, ranks: &[usize]) -> Option<usize> {
     if ranks.is_empty() || policy == ParentRankPolicy::Tolerance {
         return None;
@@ -198,6 +272,55 @@ pub(crate) struct SampledMultilevelFactorizationSnapshot<Item> {
     pub(crate) cycles: Vec<ExecutedSampledCycleSnapshot<Item>>,
     pub(crate) active_indices: Vec<usize>,
     pub(crate) diagonal: Vec<IndexedDiagonalBlockSnapshot<Item>>,
+}
+
+/// Write the version-1 snapshot one cycle or diagonal block at a time.
+#[derive(Serialize)]
+#[serde(bound(serialize = "Item: Serialize"))]
+struct FactorSnapshotRef<'a, Item: MatrixId + Lapack + Gemm + HermitianRankK>
+where
+    Item::Real: Into<Item>,
+{
+    version: u32,
+    dimension: usize,
+    #[serde(serialize_with = "serialize_cycles")]
+    cycles: &'a [ExecutedSampledCycle<Item>],
+    active_indices: &'a [usize],
+    #[serde(serialize_with = "serialize_diagonal")]
+    diagonal: &'a [IndexedDiagonalBlock<Item>],
+}
+
+fn serialize_cycles<Item, S>(
+    cycles: &[ExecutedSampledCycle<Item>],
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    Item: MatrixId + Lapack + Gemm + HermitianRankK + Serialize,
+    Item::Real: Into<Item>,
+    S: serde::Serializer,
+{
+    serializer.collect_seq(cycles.iter().map(|executed| ExecutedSampledCycleSnapshot {
+        level: executed.level,
+        batch: executed.batch,
+        cycle: executed.cycle.snapshot(),
+    }))
+}
+
+fn serialize_diagonal<Item, S>(
+    blocks: &[IndexedDiagonalBlock<Item>],
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    Item: MatrixId + Lapack + Gemm + HermitianRankK + Serialize,
+    Item::Real: Into<Item>,
+    S: serde::Serializer,
+{
+    use serde::ser::SerializeSeq;
+    let mut seq = serializer.serialize_seq(Some(blocks.len()))?;
+    for block in blocks {
+        seq.serialize_element(&block.snapshot().map_err(serde::ser::Error::custom)?)?;
+    }
+    seq.end()
 }
 
 type RestoredSampledParts<Item> = (
@@ -267,7 +390,8 @@ fn parallel_workspace_right_updates<Item, Workspace, Cycle, Sources, Update>(
     family: SampleFamily,
     rows: usize,
     cycles: &[&Cycle],
-    sources: Sources,
+    budget: Option<usize>,
+    indices: Sources,
     update: Update,
 ) -> Result<(), SampledCycleError>
 where
@@ -275,54 +399,110 @@ where
     Item::Real: Send + Sync,
     Workspace: MutableSampleWorkspace<Item>,
     Cycle: Sync,
-    Sources: for<'a> Fn(&'a Cycle) -> &'a [usize] + Send + Sync,
+    Sources: for<'a> Fn(&'a Cycle) -> (&'a [usize], &'a [usize]) + Send + Sync,
     Update: Fn(&Cycle, &DynArray<Item, 2>) -> Result<IndexedRightUpdate<Item>, SampledCycleError>
         + Send
         + Sync,
 {
     use rayon::prelude::*;
 
-    if cycles.is_empty() {
+    if rows == 0 || cycles.is_empty() {
         return Ok(());
     }
-    let mut required = cycles
+    // Each row is independent. Cycles can also be streamed if earlier writes
+    // cannot change any later input. Shared destinations are added in plan order.
+    let budget = budget.unwrap_or(usize::MAX);
+    let bytes_per_row = |cycle: &Cycle| {
+        let (source, destination) = indices(cycle);
+        // Allow for the union, gather, transposed input, pivot and delta panels.
+        source
+            .len()
+            .saturating_add(destination.len())
+            .saturating_mul(4 * std::mem::size_of::<Item>())
+    };
+    let total = cycles
         .iter()
-        .flat_map(|cycle| sources(cycle).iter().copied())
-        .collect::<Vec<_>>();
-    required.sort_unstable();
-    required.dedup();
-    let input = workspace.read_family_columns(family, rows, &required)?;
-    let positions = required
-        .iter()
-        .enumerate()
-        .map(|(local, &global)| (global, local))
-        .collect::<HashMap<_, _>>();
-    let updates = pool.install(|| {
-        cycles
-            .par_iter()
-            .map(|cycle| {
-                let source = sources(cycle);
-                let mut gathered = DynArray::<Item, 2>::from_shape([rows, source.len()]);
-                for row in 0..rows {
-                    for (local, global) in source.iter().enumerate() {
-                        gathered[[row, local]] = input[[row, positions[global]]];
-                    }
+        .fold(0usize, |n, c| n.saturating_add(bytes_per_row(c)));
+    let can_split_cycles = total.saturating_mul(rows) > budget && {
+        let mut written = HashSet::new();
+        cycles.iter().all(|cycle| {
+            let (source, destination) = indices(cycle);
+            let independent = source.iter().all(|index| !written.contains(index));
+            written.extend(destination.iter().copied());
+            independent
+        })
+    };
+    let mut begin = 0;
+    while begin < cycles.len() {
+        let mut end = cycles.len();
+        let mut width_bytes = total;
+        if can_split_cycles {
+            end = begin + 1;
+            width_bytes = bytes_per_row(cycles[begin]);
+            while end < cycles.len() {
+                let next = width_bytes.saturating_add(bytes_per_row(cycles[end]));
+                if next.saturating_mul(rows) > budget {
+                    break;
                 }
-                update(cycle, &gathered)
-            })
-            .collect::<Result<Vec<_>, _>>()
-    })?;
-    for update in updates {
-        workspace.add_family_columns(family, rows, &update.indices, &update.values)?;
+                width_bytes = next;
+                end += 1;
+            }
+        }
+        let group = &cycles[begin..end];
+        let mut required: Vec<_> = group
+            .iter()
+            .flat_map(|cycle| indices(cycle).0.iter().copied())
+            .collect();
+        required.sort_unstable();
+        required.dedup();
+        let positions: HashMap<_, _> = required
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(local, global)| (global, local))
+            .collect();
+        let row_step = if workspace.supports_row_windows() {
+            (budget / width_bytes.max(1)).clamp(1, rows)
+        } else {
+            rows
+        };
+        for start in (0..rows).step_by(row_step) {
+            let count = row_step.min(rows - start);
+            let input = workspace.read_family_window(family, start, count, &required)?;
+            let updates = pool.install(|| {
+                group
+                    .par_iter()
+                    .map(|cycle| {
+                        let (source, destination) = indices(cycle);
+                        let mut gathered = DynArray::<Item, 2>::from_shape([count, source.len()]);
+                        for (local, global) in source.iter().enumerate() {
+                            let column = positions[global];
+                            for row in 0..count {
+                                gathered[[row, local]] = input[[row, column]];
+                            }
+                        }
+                        let panel = update(cycle, &gathered)?;
+                        debug_assert_eq!(panel.indices, destination);
+                        Ok(panel)
+                    })
+                    .collect::<Result<Vec<_>, SampledCycleError>>()
+            })?;
+            drop(input);
+            for panel in updates {
+                workspace.add_family_window(family, start, count, &panel.indices, &panel.values)?;
+            }
+        }
+        begin = end;
     }
     Ok(())
 }
 
-fn parallel_update_prepared_id_workspace<Item, Workspace>(
+fn parallel_update_id_workspace<Item, Workspace>(
     pool: &rayon::ThreadPool,
-    cycles: &[&PreparedSampledCycle<Item>],
+    cycles: &[&ElementaryFactor<Item>],
     workspace: &mut Workspace,
     rows: usize,
+    budget: Option<usize>,
 ) -> Result<(), SampledCycleError>
 where
     Item: MatrixId + Lapack + Send + Sync,
@@ -330,22 +510,48 @@ where
     Workspace: MutableSampleWorkspace<Item>,
 {
     let has_z = workspace.has_z();
-    let mut apply = |family, mode, inverse| {
+    let mut apply = |family, mode, opposite, inverse| {
         parallel_workspace_right_updates(
             pool,
             workspace,
             family,
             rows,
             cycles,
-            move |cycle| cycle.id_right_source_indices(mode),
-            move |cycle, input| Ok(cycle.id_right_update_gathered(input, mode, inverse)),
+            budget,
+            move |cycle| {
+                (
+                    cycle.right_source_indices(mode),
+                    cycle.right_source_indices(opposite),
+                )
+            },
+            move |cycle, input| Ok(cycle.right_update_gathered(input, mode, inverse)),
         )
     };
-    apply(SampleFamily::YTest, FactorMode::NoTrans, false)?;
-    apply(SampleFamily::YSketch, FactorMode::Transpose, true)?;
+    apply(
+        SampleFamily::YTest,
+        FactorMode::NoTrans,
+        FactorMode::Transpose,
+        false,
+    )?;
+    apply(
+        SampleFamily::YSketch,
+        FactorMode::Transpose,
+        FactorMode::NoTrans,
+        true,
+    )?;
     if has_z {
-        apply(SampleFamily::ZTest, FactorMode::NoTrans, false)?;
-        apply(SampleFamily::ZSketch, FactorMode::Transpose, true)?;
+        apply(
+            SampleFamily::ZTest,
+            FactorMode::NoTrans,
+            FactorMode::Transpose,
+            false,
+        )?;
+        apply(
+            SampleFamily::ZSketch,
+            FactorMode::Transpose,
+            FactorMode::NoTrans,
+            true,
+        )?;
     }
     Ok(())
 }
@@ -355,6 +561,7 @@ fn parallel_update_completed_lu_workspace<Item, Workspace>(
     cycles: &[&SampledSkeletonizationCycle<Item>],
     workspace: &mut Workspace,
     rows: usize,
+    budget: Option<usize>,
 ) -> Result<(), SampledCycleError>
 where
     Item: MatrixId + Lapack + Gemm + HermitianRankK + Send + Sync,
@@ -367,7 +574,13 @@ where
         SampleFamily::YTest,
         rows,
         cycles,
-        |cycle| cycle.upper_right_source_indices(FactorMode::Transpose),
+        budget,
+        |cycle| {
+            (
+                cycle.upper_right_source_indices(FactorMode::Transpose),
+                cycle.upper_right_source_indices(FactorMode::NoTrans),
+            )
+        },
         |cycle, input| cycle.upper_right_update_gathered(input, FactorMode::Transpose, false),
     )?;
     parallel_workspace_right_updates(
@@ -376,7 +589,13 @@ where
         SampleFamily::YSketch,
         rows,
         cycles,
-        |cycle| cycle.lower_right_source_indices(FactorMode::Transpose),
+        budget,
+        |cycle| {
+            (
+                cycle.lower_right_source_indices(FactorMode::Transpose),
+                cycle.lower_right_source_indices(FactorMode::NoTrans),
+            )
+        },
         |cycle, input| cycle.lower_right_update_gathered(input, FactorMode::Transpose, true),
     )?;
     if workspace.has_z() {
@@ -386,7 +605,13 @@ where
             SampleFamily::ZTest,
             rows,
             cycles,
-            |cycle| cycle.lower_right_source_indices(FactorMode::NoTrans),
+            budget,
+            |cycle| {
+                (
+                    cycle.lower_right_source_indices(FactorMode::NoTrans),
+                    cycle.lower_right_source_indices(FactorMode::Transpose),
+                )
+            },
             |cycle, input| cycle.lower_right_update_gathered(input, FactorMode::NoTrans, false),
         )?;
         parallel_workspace_right_updates(
@@ -395,10 +620,68 @@ where
             SampleFamily::ZSketch,
             rows,
             cycles,
-            |cycle| cycle.upper_right_source_indices(FactorMode::NoTrans),
+            budget,
+            |cycle| {
+                (
+                    cycle.upper_right_source_indices(FactorMode::NoTrans),
+                    cycle.upper_right_source_indices(FactorMode::Transpose),
+                )
+            },
             |cycle, input| cycle.upper_right_update_gathered(input, FactorMode::NoTrans, true),
         )?;
     }
+    Ok(())
+}
+
+/// Activate raw rows by replaying each completed joint batch on the suffix.
+fn activate_workspace_rows<Item, Workspace>(
+    workspace: &mut Workspace,
+    required: usize,
+    cycles: &[ExecutedSampledCycle<Item>],
+    pool: &rayon::ThreadPool,
+    budget: Option<usize>,
+) -> Result<(), SampledCycleError>
+where
+    Item: MatrixId + Lapack + Gemm + HermitianRankK + Send + Sync,
+    Item::Real: Into<Item> + Send + Sync,
+    Workspace: MutableSampleWorkspace<Item>,
+{
+    workspace.activate_prefix(required, |suffix| {
+        let rows = suffix.rows();
+        let mut active = vec![true; suffix.dimension()];
+        let mut last_level = None;
+        for level in cycles.chunk_by(|a, b| a.level == b.level) {
+            for batch in level.chunk_by(|a, b| a.batch == b.batch) {
+                let ids = batch
+                    .iter()
+                    .map(|entry| entry.cycle.sample_id_factor())
+                    .collect::<Vec<_>>();
+                let lus = batch.iter().map(|entry| &entry.cycle).collect::<Vec<_>>();
+                parallel_update_id_workspace(pool, &ids, suffix, rows, budget)
+                    .map_err(|error| SampleError::Provider(error.to_string()))?;
+                parallel_update_completed_lu_workspace(pool, &lus, suffix, rows, budget)
+                    .map_err(|error| SampleError::Provider(error.to_string()))?;
+                for cycle in lus {
+                    for &index in cycle.redundant_indices() {
+                        active[index] = false;
+                    }
+                }
+            }
+            let columns = active
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &keep)| keep.then_some(i))
+                .collect::<Vec<_>>();
+            suffix.finish_level(level[0].level, &columns)?;
+            suffix.level_committed()?;
+            last_level = Some(level[0].level);
+        }
+        if last_level.is_none() {
+            // A preceding passive level can still have a published checkpoint.
+            suffix.finish_level(0, &(0..suffix.dimension()).collect::<Vec<_>>())?;
+        }
+        Ok(())
+    })?;
     Ok(())
 }
 
@@ -442,39 +725,6 @@ impl<Item: MatrixId + Lapack + Gemm + HermitianRankK> SampledMultilevelFactoriza
 where
     Item::Real: Into<Item>,
 {
-    /// Build a durable factor snapshot from the state accumulated so far.
-    /// This is used by the streaming checkpoint path before the final
-    /// diagonal block has been extracted.
-    fn snapshot_parts(
-        dimension: usize,
-        cycles: &[ExecutedSampledCycle<Item>],
-        active: &[bool],
-        diagonal: &[IndexedDiagonalBlock<Item>],
-    ) -> Result<SampledMultilevelFactorizationSnapshot<Item>, SampledCycleError> {
-        Ok(SampledMultilevelFactorizationSnapshot {
-            version: 1,
-            dimension,
-            cycles: cycles
-                .iter()
-                .map(|executed| ExecutedSampledCycleSnapshot {
-                    level: executed.level,
-                    batch: executed.batch,
-                    cycle: executed.cycle.snapshot(),
-                })
-                .collect(),
-            active_indices: active
-                .iter()
-                .enumerate()
-                .filter_map(|(index, &is_active)| is_active.then_some(index))
-                .collect(),
-            diagonal: diagonal
-                .iter()
-                .map(IndexedDiagonalBlock::snapshot)
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(SampledCycleError::InvalidPlan)?,
-        })
-    }
-
     fn restore_snapshot_parts(
         snapshot: SampledMultilevelFactorizationSnapshot<Item>,
     ) -> Result<RestoredSampledParts<Item>, SampledCycleError> {
@@ -513,6 +763,7 @@ where
         Ok((cycles, active, diagonal))
     }
 
+    #[cfg(test)]
     pub(crate) fn snapshot(&self) -> SampledMultilevelFactorizationSnapshot<Item> {
         SampledMultilevelFactorizationSnapshot {
             version: 1,
@@ -584,7 +835,13 @@ where
     where
         Item: Serialize,
     {
-        CheckpointStore::new(path).write_payload(&self.snapshot())
+        CheckpointStore::new(path).write_payload(&FactorSnapshotRef {
+            version: 1,
+            dimension: self.dimension,
+            cycles: &self.cycles,
+            active_indices: &self.active_indices,
+            diagonal: &self.diagonal,
+        })
     }
 
     /// Restore a factor collection and recreate its apply pool.
@@ -752,6 +1009,8 @@ where
                 active_dofs_after: active.iter().filter(|&&value| value).count(),
                 elapsed_seconds: level_start.elapsed().as_secs_f64(),
                 maximum_sample_rows_used: sample_rows,
+                minimum_sample_rows_required: 0,
+                sample_budget_shortfall: 0,
                 minimum_rank: ranks.iter().copied().min().unwrap_or(0),
                 maximum_rank: ranks.iter().copied().max().unwrap_or(0),
                 mean_rank: if ranks.is_empty() {
@@ -907,6 +1166,9 @@ where
             plan,
             id_method,
             SampledFactorizationOptions {
+                sample_use: crate::configuration::SampleUse::FullCache,
+                sample_oversampling: 8,
+                fail_if_insufficient: true,
                 nullification: NullificationMethod::Projection {
                     solver: least_squares,
                     regularization,
@@ -1022,14 +1284,14 @@ where
                 workspace.dimension()
             )));
         }
-        if workspace.rows() < sample_rows {
+        if workspace.available_rows() < sample_rows {
             return Err(SampleError::InsufficientRows {
                 requested: sample_rows,
-                available: workspace.rows(),
+                available: workspace.available_rows(),
             }
             .into());
         }
-        if sample_rows < plan.required_sample_rows {
+        if sample_rows < plan.required_sample_rows && options.fail_if_insufficient {
             return Err(SampleError::InsufficientRows {
                 requested: plan.required_sample_rows,
                 available: sample_rows,
@@ -1054,7 +1316,7 @@ where
                 "RSRS factorization: dofs={} supplied_samples={} available_samples={} required_samples={}",
                 workspace.dimension(),
                 sample_rows,
-                workspace.rows(),
+                workspace.available_rows(),
                 plan.required_sample_rows
             );
             eprintln!(
@@ -1078,10 +1340,17 @@ where
                     snapshot.dimension, dimension
                 )));
             }
-            let next_level = std::env::var("RSRS_RESUME_NEXT_LEVEL")
+            let next_level_position = std::env::var("RSRS_RESUME_NEXT_LEVEL")
                 .ok()
                 .and_then(|value| value.parse::<usize>().ok())
                 .unwrap_or(0);
+            if next_level_position > plan.levels.len() {
+                return Err(SampledCycleError::InvalidPlan(format!(
+                    "resume position {} exceeds the {} planned levels",
+                    next_level_position,
+                    plan.levels.len()
+                )));
+            }
             let (restored_cycles, restored_active, restored_diagonal) =
                 Self::restore_snapshot_parts(snapshot)?;
             cycles = restored_cycles;
@@ -1090,12 +1359,15 @@ where
             if runtime_logging {
                 eprintln!(
                     "Resuming RSRS factorization at level {} with {} active DOFs and {} prior cycles",
-                    next_level,
+                    plan.levels
+                        .get(next_level_position)
+                        .map(|level| level.level)
+                        .unwrap_or(next_level_position),
                     active.iter().filter(|&&value| value).count(),
                     cycles.len()
                 );
             }
-            next_level
+            next_level_position
         } else {
             0
         };
@@ -1103,6 +1375,48 @@ where
         let mut batch_reports = Vec::new();
         let mut level_reports = Vec::new();
         let mut inherited_ranks = HashMap::<usize, Vec<usize>>::new();
+        // Tolerance-driven legacy RSRS grows one shared active sample prefix
+        // as levels progress. It never shrinks that prefix at a later level.
+        let mut active_level_sample_rows = 0usize;
+        let tolerance_rank_selection = !matches!(plan.rank_selection, RankSelection::Fixed { .. });
+        if resume_next_level > 0 {
+            // The portable factors already identify each box's retained and
+            // eliminated DOFs. Recover the inherited ranks and growing prefix
+            // even for checkpoints written before level-budget row activation.
+            let mut previous_active = vec![true; dimension];
+            for level in plan.levels.iter().take(resume_next_level) {
+                if options.sample_use == SampleUse::LevelBudget && tolerance_rank_selection {
+                    active_level_sample_rows =
+                        active_level_sample_rows.max(level.tolerance_budget(
+                            &previous_active,
+                            &inherited_ranks,
+                            plan.parent_rank_policy,
+                            options.sample_oversampling,
+                        ));
+                }
+                let parents = level
+                    .batches
+                    .iter()
+                    .flat_map(|batch| &batch.cycles)
+                    .filter_map(|cycle| {
+                        cycle
+                            .parent_id
+                            .map(|parent| (&cycle.target_indices, parent))
+                    })
+                    .flat_map(|(indices, parent)| indices.iter().map(move |&index| (index, parent)))
+                    .collect::<HashMap<_, _>>();
+                inherited_ranks.clear();
+                for entry in cycles.iter().filter(|entry| entry.level == level.level) {
+                    let kept = entry.cycle.skeleton_indices();
+                    if let Some(parent) = kept.first().and_then(|i| parents.get(i)) {
+                        inherited_ranks.entry(*parent).or_default().push(kept.len());
+                    }
+                    for &i in entry.cycle.redundant_indices() {
+                        previous_active[i] = false;
+                    }
+                }
+            }
+        }
         let mut memory_states = Vec::<WorkspaceMemoryState>::new();
         let initial_estimate = estimate_level_batch_bytes::<Item>(
             plan.levels.first(),
@@ -1119,7 +1433,10 @@ where
         }
 
         for (level_position, planned_level) in plan.levels.iter().enumerate() {
-            if planned_level.level < resume_next_level {
+            // Checkpoints store the next plan position, not a numeric tree
+            // level: tolerance plans visit levels from root to leaves and
+            // their numeric labels can therefore descend.
+            if level_position < resume_next_level {
                 continue;
             }
             let level_rayon_threads = options
@@ -1144,24 +1461,100 @@ where
             let active_before = active.iter().filter(|&&value| value).count();
             let cycles_before = cycles.len();
             if runtime_logging {
-                let merged_boxes = planned_level
-                    .batches
-                    .iter()
-                    .flat_map(|batch| batch.cycles.iter())
-                    .filter(|cycle| cycle.parent_id.is_some())
-                    .count();
-                eprintln!("%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%");
                 eprintln!(
-                    "Current Level: {}. Indices supplied by the factorization plan",
-                    planned_level.level
+                    "[rsrs][begin] level={} step={}/{} active_dofs={} available_rows={} batches={} rayon_threads={} boxes_with_child_ranks={}",
+                    planned_level.level, level_position + 1, plan.levels.len(), active_before,
+                    sample_rows, planned_level.batches.len(), pool.current_num_threads(), inherited_ranks.len()
                 );
-                eprintln!("Number of merged boxes: {merged_boxes}");
             }
+            let mut level_budget_required = 0usize;
+            let mut level_budget_shortfall = 0usize;
+            if options.sample_use == SampleUse::LevelBudget && tolerance_rank_selection {
+                // Determine the level-wide request before processing batches.
+                // This gives every cycle at a level the same active prefix,
+                // matching the legacy grow-as-you-go tolerance path.
+                let required_this_level = planned_level.tolerance_budget(
+                    &active,
+                    &inherited_ranks,
+                    plan.parent_rank_policy,
+                    options.sample_oversampling,
+                );
+                active_level_sample_rows = active_level_sample_rows.max(required_this_level);
+                level_budget_required = active_level_sample_rows;
+                level_budget_shortfall = active_level_sample_rows.saturating_sub(sample_rows);
+                if runtime_logging {
+                    let action = if level_budget_shortfall == 0 {
+                        "reuse"
+                    } else if options.fail_if_insufficient {
+                        "request_more"
+                    } else {
+                        "use_available"
+                    };
+                    eprintln!(
+                        "[rsrs][level-budget] level={} active_dofs={} required_rows={} available_rows={} missing_rows={} action={}",
+                        planned_level.level, active_before, level_budget_required, sample_rows,
+                        level_budget_shortfall, action
+                    );
+                }
+                if active_level_sample_rows > sample_rows && options.fail_if_insufficient {
+                    return Err(SampleError::LevelInsufficientRows {
+                        level: planned_level.level,
+                        active_dofs: active_before,
+                        requested: active_level_sample_rows,
+                        available: sample_rows,
+                    }
+                    .into());
+                }
+            }
+            if options.sample_use == SampleUse::LevelBudget {
+                let requested = if tolerance_rank_selection {
+                    active_level_sample_rows
+                } else {
+                    // DOFs can only be removed within a level. The largest
+                    // eligible box on entry bounds every later batch prefix.
+                    planned_level.batches.iter().flat_map(|batch| &batch.cycles).filter_map(|cycle| {
+                        let target = filter_active(&cycle.target_indices, &active);
+                        let selection = inherited_ranks.get(&cycle.box_id)
+                            .and_then(|ranks| inherited_rank(plan.parent_rank_policy, ranks))
+                            .map(crate::interpolative_decomposition::IdRankSelection::Fixed)
+                            .unwrap_or_else(|| configured_rank::<Item>(plan.rank_selection));
+                        if target.len() < 2 || matches!(selection,
+                            crate::interpolative_decomposition::IdRankSelection::Fixed(rank) if rank == 0 || rank >= target.len()) {
+                            return None;
+                        }
+                        let mut near = filter_active(&cycle.near_indices, &active);
+                        near.extend_from_slice(&target);
+                        near.sort_unstable();
+                        near.dedup();
+                        Some(active_cycle_sample_budget::<Item>(selection, target.len(), near.len(),
+                            cycle.sample_rows, options.sample_oversampling))
+                    }).max().unwrap_or(0)
+                }.max(1).min(sample_rows);
+                let prior = workspace.materialized_rows();
+                let activation_start = Instant::now();
+                if runtime_logging {
+                    eprintln!("[rsrs][workspace] level={} selected_raw_rows={} previous_working_rows={} requested_prefix={} new_cached_rows={} prior_cycles={} active_dofs={}",
+                        planned_level.level, sample_rows, prior, requested, requested.saturating_sub(prior), cycles.len(), active_before);
+                }
+                activate_workspace_rows(
+                    workspace,
+                    requested,
+                    &cycles,
+                    &pool,
+                    options.maximum_batch_workspace_bytes,
+                )?;
+                if runtime_logging {
+                    eprintln!("[rsrs][workspace-ready] level={} working_rows={} activation_elapsed={:.3}s",
+                        planned_level.level, workspace.rows().min(sample_rows), activation_start.elapsed().as_secs_f64());
+                }
+            }
+            let workspace_rows = workspace.rows().min(sample_rows);
             let mut next_inherited_ranks = HashMap::<usize, Vec<usize>>::new();
             for (batch_index, batch) in planned_level.batches.iter().enumerate() {
                 let batch_started = Instant::now();
                 let cycle_reports_before = cycle_reports.len();
                 let active_batch_before = active.iter().filter(|&&value| value).count();
+                let mut batch_budget_required = 0usize;
                 let tasks = batch
                     .cycles
                     .iter()
@@ -1187,18 +1580,52 @@ where
                         near.extend(target.iter().copied());
                         near.sort_unstable();
                         near.dedup();
+                        let cycle_budget = active_cycle_sample_budget::<Item>(
+                            rank_selection,
+                            target.len(),
+                            near.len(),
+                            cycle_plan.sample_rows,
+                            options.sample_oversampling,
+                        );
+                        batch_budget_required = batch_budget_required.max(cycle_budget);
+                        let local_sample_rows = match options.sample_use {
+                            SampleUse::FullCache => sample_rows,
+                            SampleUse::LevelBudget if tolerance_rank_selection => {
+                                active_level_sample_rows.min(sample_rows)
+                            }
+                            SampleUse::LevelBudget => cycle_budget.min(sample_rows),
+                        };
                         Some((
                             target,
                             near,
                             rank_selection,
-                            cycle_plan
-                                .sample_rows
-                                .unwrap_or(sample_rows)
-                                .min(sample_rows),
+                            local_sample_rows,
                             cycle_plan.parent_id,
                         ))
                     })
                     .collect::<Vec<_>>();
+                level_budget_required = level_budget_required.max(batch_budget_required);
+                level_budget_shortfall =
+                    level_budget_shortfall.max(batch_budget_required.saturating_sub(sample_rows));
+                if batch_budget_required > sample_rows && runtime_logging {
+                    eprintln!(
+                        "[rsrs][budget] level={} required_rows={} available_rows={} mode={:?}",
+                        planned_level.level, batch_budget_required, sample_rows, options.sample_use
+                    );
+                }
+                if batch_budget_required > sample_rows && !options.fail_if_insufficient {
+                    // The user maximum is a hard cap. Continue with the
+                    // available prefix, and make the shortfall explicit in
+                    // the level report.
+                } else if batch_budget_required > sample_rows {
+                    return Err(SampleError::LevelInsufficientRows {
+                        level: planned_level.level,
+                        active_dofs: active_before,
+                        requested: batch_budget_required,
+                        available: sample_rows,
+                    }
+                    .into());
+                }
                 let max_sample_rows = tasks
                     .iter()
                     .map(|(_, _, _, local_sample_rows, _)| *local_sample_rows)
@@ -1259,6 +1686,9 @@ where
                     .map(|tile| tile_snapshot_columns(&task_columns, tile).len())
                     .max()
                     .unwrap_or(0);
+                let mut nullification_worker_seconds = 0.0;
+                let mut id_worker_seconds = 0.0;
+                let mut block_extraction_worker_seconds = 0.0;
                 let id_started = Instant::now();
                 let mut prepared = Vec::new();
                 for wave in &task_tile_waves {
@@ -1278,10 +1708,12 @@ where
                                 .map(|&task_index| (task_index, Arc::clone(&state))),
                         );
                     }
+                    let mut kernel_times = vec![(0.0, 0.0); wave_jobs.len()];
                     let mut wave_prepared = pool.install(|| {
                         wave_jobs
                             .into_par_iter()
-                            .map(|(task_index, state)| {
+                            .zip(kernel_times.par_iter_mut())
+                            .map(|((task_index, state), times)| {
                                 let (
                                     target,
                                     near,
@@ -1294,7 +1726,7 @@ where
                                     options.reuse_worker_workspaces,
                                     &worker_workspaces,
                                     |workspace| {
-                                        SampledSkeletonizationCycle::prepare_ranked_with_options_and_workspace(
+                                        let result = SampledSkeletonizationCycle::prepare_ranked_with_options_and_workspace(
                                             state.as_ref(),
                                             *local_sample_rows,
                                             target,
@@ -1304,7 +1736,9 @@ where
                                             options.clone(),
                                             symmetry,
                                             workspace,
-                                        )
+                                        );
+                                        *times = (workspace.last_nullification_seconds, workspace.last_id_seconds);
+                                        result
                                     },
                                 ) {
                                         Ok(prepared) => prepared,
@@ -1326,6 +1760,10 @@ where
                             })
                             .collect::<Result<Vec<_>, _>>()
                     })?;
+                    for (nullification, id) in kernel_times {
+                        nullification_worker_seconds += nullification;
+                        id_worker_seconds += id;
+                    }
                     prepared.extend(wave_prepared.drain(..).flatten());
                 }
                 prepared.sort_unstable_by_key(|(task_index, ..)| *task_index);
@@ -1336,13 +1774,14 @@ where
                 let id_update_started = Instant::now();
                 let prepared_cycles = prepared
                     .iter()
-                    .map(|(_, cycle, _, _, _, _, _, _)| cycle)
+                    .map(|(_, cycle, _, _, _, _, _, _)| cycle.sample_id_factor())
                     .collect::<Vec<_>>();
-                parallel_update_prepared_id_workspace(
+                parallel_update_id_workspace(
                     &pool,
                     &prepared_cycles,
                     workspace,
-                    sample_rows,
+                    workspace_rows,
+                    options.maximum_batch_workspace_bytes,
                 )?;
                 let id_update_seconds = id_update_started.elapsed().as_secs_f64();
                 let memory_after_id_update = process_memory_snapshot();
@@ -1429,11 +1868,13 @@ where
                             )
                         }));
                     }
+                    let mut extraction_times = vec![0.0; wave_jobs.len()];
                     let mut wave_computed = pool.install(|| {
                         wave_jobs
                             .into_par_iter()
+                            .zip(extraction_times.par_iter_mut())
                             .map(
-                                |((
+                                |(((
                                      task_index,
                                      prepared_cycle,
                                      near,
@@ -1442,20 +1883,22 @@ where
                                      near_size,
                                      id_seconds,
                                      parent_id,
-                                 ), state)| {
+                                 ), state), seconds)| {
                                     let started = Instant::now();
                                     let cycle = with_worker_workspace(
                                         options.reuse_worker_workspaces,
                                         &worker_workspaces,
                                         |workspace| {
-                                            SampledSkeletonizationCycle::finish_after_id_with_workspace(
+                                            let result = SampledSkeletonizationCycle::finish_after_id_with_workspace(
                                                 state.as_ref(),
                                                 local_sample_rows,
                                                 prepared_cycle,
                                                 &near,
                                                 options.clone(),
                                                 workspace,
-                                            )
+                                            );
+                                            *seconds = workspace.last_block_extraction_seconds;
+                                            result
                                         },
                                     )?;
                                     Ok::<_, SampledCycleError>((
@@ -1470,6 +1913,7 @@ where
                             )
                             .collect::<Result<Vec<_>, _>>()
                     })?;
+                    block_extraction_worker_seconds += extraction_times.iter().sum::<f64>();
                     computed.append(&mut wave_computed);
                 }
                 computed.sort_unstable_by_key(|(task_index, ..)| *task_index);
@@ -1529,7 +1973,8 @@ where
                     &pool,
                     &completed_cycles,
                     workspace,
-                    sample_rows,
+                    workspace_rows,
+                    options.maximum_batch_workspace_bytes,
                 )?;
                 let lu_update_seconds = lu_update_started.elapsed().as_secs_f64();
                 let memory_after_lu_update = process_memory_snapshot();
@@ -1571,6 +2016,9 @@ where
                     maximum_concurrent_snapshot_tiles,
                     maximum_concurrent_snapshot_bytes,
                     maximum_snapshot_columns,
+                    nullification_worker_seconds,
+                    id_worker_seconds,
+                    block_extraction_worker_seconds,
                     id_seconds,
                     id_update_seconds,
                     near_extraction_seconds,
@@ -1594,41 +2042,47 @@ where
                 });
                 if runtime_logging {
                     let batch_cycles = &cycle_reports[cycle_reports_before..];
+                    let mut targets = 0;
+                    let mut near_sum = 0;
+                    let mut largest_near = 0;
+                    let mut skeletons = 0;
+                    for cycle in batch_cycles {
+                        targets += cycle.target_size;
+                        near_sum += cycle.near_size;
+                        largest_near = largest_near.max(cycle.near_size);
+                        skeletons += cycle.skeleton_size;
+                    }
+                    let eliminated = active_batch_before - active_batch_after;
+                    let rss = if process_memory.peak_resident_bytes > 0 {
+                        format!(
+                            "  RSS={:.1} MiB  peak_RSS={:.1} MiB",
+                            process_memory.resident_bytes as f64 / 1_048_576.0,
+                            process_memory.peak_resident_bytes as f64 / 1_048_576.0
+                        )
+                    } else {
+                        String::new()
+                    };
                     eprintln!(
-                        "[rsrs][batch] level={} batch={} boxes={} dofs={}->{}",
-                        planned_level.level,
-                        batch_index,
-                        completed_cycles,
-                        active_batch_before,
-                        active_batch_after
-                    );
-                    eprintln!(
-                        "  sizes: target={} near={} sketch={} residual={} samples={}",
-                        batch_cycles
-                            .iter()
-                            .map(|report| report.target_size)
-                            .sum::<usize>(),
-                        batch_cycles
-                            .iter()
-                            .map(|report| report.near_size)
-                            .sum::<usize>(),
-                        batch_cycles
-                            .iter()
-                            .map(|report| report.skeleton_size)
-                            .sum::<usize>(),
-                        batch_cycles
-                            .iter()
-                            .map(|report| report.redundant_size)
-                            .sum::<usize>(),
-                        max_sample_rows
-                    );
-                    eprintln!(
-                        "  times: id={:.3}s near={:.3}s lu={:.3}s batch={:.3}s total={:.3}s",
-                        id_seconds,
-                        near_extraction_seconds,
-                        lu_update_seconds,
-                        batch_started.elapsed().as_secs_f64(),
-                        total_start.elapsed().as_secs_f64()
+                        concat!(
+                            "\n[rsrs][batch] level={} batch={}/{}  completed_boxes={}/{} planned",
+                            "\n  DOFs      active={}->{}  target={}",
+                            "\n            skeleton={}  eliminated={}  near_dofs_summed={}  max_near_dofs_per_box={}",
+                            "\n  Rows      max_used={}  workspace_rows={}",
+                            "\n  Workers   nullification={:.3}s  ID={:.3}s  block_extraction={:.3}s (summed)",
+                            "\n  Wall      ID_preparation={:.3}s  block_extraction_and_LU={:.3}s",
+                            "\n  Updates   after_ID={:.3}s  after_LU={:.3}s (wall)",
+                            "\n  Elapsed   batch={:.3}s  level={:.3}s  factorisation={:.3}s",
+                            "\n  Storage   retained_factors={:.1} MiB  estimated_peak_snapshot={:.1} MiB{}",
+                        ),
+                        planned_level.level, batch_index + 1, planned_level.batches.len(),
+                        completed_cycles, batch.cycles.len(), active_batch_before, active_batch_after,
+                        targets, skeletons, eliminated, near_sum, largest_near, max_sample_rows, workspace_rows,
+                        nullification_worker_seconds, id_worker_seconds, block_extraction_worker_seconds,
+                        id_seconds, near_extraction_seconds, id_update_seconds, lu_update_seconds,
+                        batch_started.elapsed().as_secs_f64(), level_start.elapsed().as_secs_f64(),
+                        total_start.elapsed().as_secs_f64(), retained_memory.total_bytes as f64 / 1_048_576.0,
+                        maximum_concurrent_snapshot_bytes as f64 / 1_048_576.0,
+                        rss,
                     );
                 }
             }
@@ -1650,6 +2104,10 @@ where
                 .map(|report| report.max_sample_rows)
                 .max()
                 .unwrap_or(0);
+            if options.sample_use == SampleUse::LevelBudget && tolerance_rank_selection {
+                level_budget_required = active_level_sample_rows;
+                level_budget_shortfall = active_level_sample_rows.saturating_sub(sample_rows);
+            }
             let memory = factor_memory(&cycles, &diagonal);
             let next_estimate = estimate_level_batch_bytes::<Item>(
                 plan.levels.get(level_position + 1),
@@ -1674,6 +2132,8 @@ where
                 active_dofs_after: active.iter().filter(|&&value| value).count(),
                 elapsed_seconds: level_start.elapsed().as_secs_f64(),
                 maximum_sample_rows_used,
+                minimum_sample_rows_required: level_budget_required,
+                sample_budget_shortfall: level_budget_shortfall,
                 minimum_rank: ranks.iter().copied().min().unwrap_or(0),
                 maximum_rank: ranks.iter().copied().max().unwrap_or(0),
                 mean_rank: if ranks.is_empty() {
@@ -1701,7 +2161,7 @@ where
                     .collect::<Vec<_>>();
                 let mut checkpoint = StreamingCheckpoint::new(dimension, &checkpoint_case);
                 checkpoint.completed_level = planned_level.level;
-                checkpoint.next_level = planned_level.level.saturating_add(1);
+                checkpoint.next_level = level_position.saturating_add(1);
                 checkpoint.active_columns = active_columns;
                 checkpoint.available_y_rows = workspace.rows();
                 checkpoint.available_z_rows = if workspace.has_z() {
@@ -1719,7 +2179,7 @@ where
                 checkpoint.resident_memory_bytes = process_memory.resident_bytes;
                 checkpoint.peak_resident_memory_bytes = process_memory.peak_resident_bytes;
                 checkpoint.workspace = Some("published_by_sample_workspace".to_string());
-                checkpoint.workspace_generation = Some(planned_level.level as u64 + 1);
+                checkpoint.workspace_generation = workspace.checkpoint_generation();
                 // Publish the factor state before the control checkpoint. The
                 // latter is the commit marker: a reader will never observe a
                 // checkpoint referring to a factor file that was only partly
@@ -1734,7 +2194,13 @@ where
                     planned_level.level
                 ));
                 let factor_store = CheckpointStore::new(&factor_path);
-                let factor_snapshot = Self::snapshot_parts(dimension, &cycles, &active, &diagonal)?;
+                let factor_snapshot = FactorSnapshotRef {
+                    version: 1,
+                    dimension,
+                    cycles: &cycles,
+                    active_indices: &checkpoint.active_columns,
+                    diagonal: &diagonal,
+                };
                 factor_store
                     .write_payload(&factor_snapshot)
                     .map_err(|error| {
@@ -1761,6 +2227,7 @@ where
                     );
                 }
             }
+            workspace.level_committed()?;
             if runtime_logging {
                 if let Some(level) = level_reports.last() {
                     let level_cycles = &cycle_reports[cycles_before..];
@@ -1778,7 +2245,7 @@ where
                             .sqrt()
                     };
                     eprintln!(
-                        "[rsrs][level] level={} boxes={} batches={} dofs={}->{}",
+                        "\n[rsrs][level] level={} boxes={} batches={} dofs={}->{}",
                         level.level,
                         level.boxes,
                         level.batches,
@@ -1786,7 +2253,7 @@ where
                         level.active_dofs_after
                     );
                     eprintln!(
-                        "  sizes: target={} near={} sketch={} residual={} samples={}",
+                        "  target_dofs={}  near_dofs_summed={}  skeleton_dofs={}  eliminated_dofs={}  max_sample_rows={}",
                         level_cycles
                             .iter()
                             .map(|report| report.target_size)
@@ -1815,24 +2282,16 @@ where
                         total_start.elapsed().as_secs_f64()
                     );
                     eprintln!(
-                        "  memory: factors={}B resident={}B peak={}B",
-                        level.retained_factor_bytes,
-                        level.resident_memory_bytes,
-                        level.peak_resident_memory_bytes
+                        "  retained_factors={:.1} MiB",
+                        level.retained_factor_bytes as f64 / 1_048_576.0
                     );
-                    eprintln!("End level cycle. Summary:");
-                    eprintln!("-------------------------");
-                    eprintln!(
-                        "Elapsed time: {:.3} s; box count: {}; active DOFs: {} -> {}; ranks: {}..{} (mean {:.2}, std {:.2})",
-                        level.elapsed_seconds,
-                        level.boxes,
-                        level.active_dofs_before,
-                        level.active_dofs_after,
-                        level.minimum_rank,
-                        level.maximum_rank,
-                        level.mean_rank,
-                        rank_stddev
-                    );
+                    if level.resident_memory_bytes != 0 {
+                        eprintln!(
+                            "  process_memory  resident={:.1} MiB  peak={:.1} MiB",
+                            level.resident_memory_bytes as f64 / 1_048_576.0,
+                            level.peak_resident_memory_bytes as f64 / 1_048_576.0,
+                        );
+                    }
                 }
             }
         }
@@ -1842,12 +2301,32 @@ where
             .enumerate()
             .filter_map(|(index, &is_active)| is_active.then_some(index))
             .collect::<Vec<_>>();
+        let final_sample_rows =
+            if options.sample_use == SampleUse::LevelBudget && tolerance_rank_selection {
+                active_level_sample_rows.min(sample_rows)
+            } else {
+                sample_rows
+            };
+        if final_sample_rows > workspace.rows() {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(rayon_threads.max(1))
+                .stack_size(RSRS_THREAD_STACK_BYTES)
+                .build()
+                .map_err(|error| SampledCycleError::InvalidPlan(error.to_string()))?;
+            activate_workspace_rows(
+                workspace,
+                final_sample_rows,
+                &cycles,
+                &pool,
+                options.maximum_batch_workspace_bytes,
+            )?;
+        }
         let extraction_started = Instant::now();
         if !active_indices.is_empty() {
-            let state = workspace.snapshot(sample_rows, &active_indices)?;
+            let state = workspace.snapshot(final_sample_rows, &active_indices)?;
             let blocks = extract_sampled_near_blocks_with_symmetry(
                 &state,
-                sample_rows,
+                final_sample_rows,
                 &active_indices,
                 &active_indices,
                 options.diagonal_extraction.regularization,
@@ -1933,8 +2412,8 @@ where
             + workspace_io.compaction_seconds;
         let report = FactorizationReport {
             dimension,
-            available_sample_rows: workspace.rows(),
-            used_sample_rows: sample_rows,
+            available_sample_rows: workspace.available_rows(),
+            used_sample_rows: workspace.rows().min(sample_rows),
             maximum_sample_rows_used,
             required_sample_rows: plan.required_sample_rows,
             loading_seconds: 0.0,
@@ -2570,6 +3049,67 @@ mod tests {
     use rlst::{base_types::c64, RlstScalar};
 
     #[test]
+    fn tiled_updates_use_original_sources_and_preserve_scatter_order() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        // First group requires a common snapshot. Second can stream boxes and
+        // shares an additive destination. The five rows give an uneven last tile.
+        for pairs in [[(0, 1), (1, 2), (0, 2)], [(0, 3), (1, 3), (1, 2)]] {
+            let cycles = pairs.map(|(source, dest)| ([source], [dest]));
+            let refs = cycles.iter().collect::<Vec<_>>();
+            let mut test = DynArray::<f64, 2>::from_shape([5, 4]);
+            let original = |row: usize, col: usize| (10 * row + col + 1) as f64;
+            for row in 0..5 {
+                for col in 0..4 {
+                    test[[row, col]] = original(row, col);
+                }
+            }
+            let mut workspace = InMemorySampleWorkspace::new(SampleBlock {
+                y_test: test,
+                y_sketch: DynArray::from_shape([5, 4]),
+                z_test: None,
+                z_sketch: None,
+            })
+            .unwrap();
+            parallel_workspace_right_updates(
+                &pool,
+                &mut workspace,
+                SampleFamily::YTest,
+                5,
+                &refs,
+                Some(128),
+                |c| (&c.0, &c.1),
+                |cycle, gathered| {
+                    assert!(gathered.shape()[0] < 5);
+                    let mut values = DynArray::from_shape(gathered.shape());
+                    values.fill_from(gathered);
+                    Ok(IndexedRightUpdate {
+                        indices: cycle.1.to_vec(),
+                        values,
+                    })
+                },
+            )
+            .unwrap();
+            let result = workspace
+                .read_family_columns(SampleFamily::YTest, 5, &[0, 1, 2, 3])
+                .unwrap();
+            for row in 0..5 {
+                for col in 0..4 {
+                    let mut expected = original(row, col);
+                    for &(src, dst) in &pairs {
+                        if dst == col {
+                            expected += original(row, src);
+                        }
+                    }
+                    assert_eq!(result[[row, col]], expected);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn snapshot_tiles_use_a_soft_union_of_columns_limit() {
         let columns = vec![vec![0, 1], vec![1, 2], vec![4, 5], vec![5, 6, 7, 8]];
         assert_eq!(
@@ -2710,12 +3250,15 @@ mod tests {
                 );
             }
         }
-        let mut test = DynArray::<c64, 2>::from_shape([n, n]);
+        // Keep one extra row for the dynamically budgeted tolerance path
+        // below; the original 12 identity rows still drive the fixed case.
+        let sample_rows = n + 1;
+        let mut test = DynArray::<c64, 2>::from_shape([sample_rows, n]);
         for index in 0..n {
             test[[index, index]] = c64::new(1.0, 0.0);
         }
-        let mut y = DynArray::<c64, 2>::from_shape([n, n]);
-        let mut z = DynArray::<c64, 2>::from_shape([n, n]);
+        let mut y = DynArray::<c64, 2>::from_shape([sample_rows, n]);
+        let mut z = DynArray::<c64, 2>::from_shape([sample_rows, n]);
         for sample in 0..n {
             for coordinate in 0..n {
                 y[[sample, coordinate]] = matrix[[coordinate, sample]];
@@ -2856,6 +3399,12 @@ mod tests {
             regularization,
         };
         let options = SampledFactorizationOptions {
+            sample_use: crate::configuration::SampleUse::FullCache,
+            // This explicit 12-row fixture validates workspace
+            // compaction, independently of the production oversampling
+            // floor used for dynamically planned cycles.
+            sample_oversampling: 0,
+            fail_if_insufficient: true,
             nullification: NullificationMethod::Projection {
                 solver: RegularizedLeastSquaresMethod::Cholesky,
                 regularization,
@@ -2894,6 +3443,9 @@ mod tests {
                 &plan,
                 IdMethod::Rrqr,
                 SampledFactorizationOptions {
+                    sample_use: crate::configuration::SampleUse::FullCache,
+                    sample_oversampling: 0,
+                    fail_if_insufficient: true,
                     maximum_batch_workspace_bytes: Some(n * 6 * 4 * std::mem::size_of::<c64>()),
                     reuse_worker_workspaces: false,
                     ..options
@@ -2969,10 +3521,13 @@ mod tests {
         let (tolerance_factors, tolerance_report) =
             SampledMultilevelFactorization::factorize_planned_with_report_and_options(
                 &provider,
-                n,
+                sample_rows,
                 &tolerance_plan,
                 IdMethod::Rrqr,
                 SampledFactorizationOptions {
+                    sample_use: crate::configuration::SampleUse::FullCache,
+                    sample_oversampling: 0,
+                    fail_if_insufficient: true,
                     nullification: NullificationMethod::Projection {
                         solver: RegularizedLeastSquaresMethod::Cholesky,
                         regularization,

@@ -57,6 +57,10 @@ pub struct Hdf5WorkingStore {
     current: File,
     overlay: File,
     rows: usize,
+    raw_row_offset: usize,
+    // An activated suffix is already replayed and compacted to the same columns
+    // as current. The next level checkpoint coalesces the two row segments.
+    extension: Option<(File, usize)>,
     block_columns: usize,
     active_columns: Vec<usize>,
     has_z: bool,
@@ -118,6 +122,8 @@ impl Hdf5WorkingStore {
             current,
             overlay,
             rows,
+            raw_row_offset: 0,
+            extension: None,
             block_columns,
             active_columns: (0..y_shape[1]).collect(),
             has_z,
@@ -170,12 +176,13 @@ impl Hdf5WorkingStore {
             .dataset("working/y_test/real")
             .map_err(backend)?
             .shape();
-        if shape != vec![rows, globals.len()] {
+        if shape.len() != 2 || shape[1] != globals.len() || shape[0] > rows {
             return Err(WorkingCacheError::InvalidBlock(format!(
                 "checkpoint workspace shape {shape:?} does not match [{rows}, {}]",
                 globals.len()
             )));
         }
+        store.rows = shape[0];
         store.current = current;
         store.current_path = current_path;
         store.active_columns = globals;
@@ -185,8 +192,74 @@ impl Hdf5WorkingStore {
         Ok(store)
     }
 
+    pub fn workspace_directory(&self) -> &Path {
+        &self.workspace
+    }
+
+    /// Select a contiguous piece of the immutable cache before any updates.
+    pub fn select_raw_rows(&mut self, start: usize, count: usize) -> Result<(), WorkingCacheError> {
+        if !self.current_is_raw || start.checked_add(count).is_none_or(|end| end > self.rows) {
+            return Err(WorkingCacheError::InvalidBlock(
+                "invalid initial raw sample window".into(),
+            ));
+        }
+        self.raw_row_offset = start;
+        self.rows = count;
+        Ok(())
+    }
+
+    pub fn attach_compact_suffix(&mut self, suffix: &Self) -> Result<(), WorkingCacheError> {
+        if self.current_is_raw
+            || suffix.current_is_raw
+            || self.extension.is_some()
+            || self.active_columns != suffix.active_columns
+            || self.raw_path != suffix.raw_path
+            || self.rows != suffix.raw_row_offset
+        {
+            return Err(WorkingCacheError::InvalidBlock(
+                "incompatible replayed sample suffix".into(),
+            ));
+        }
+        self.extension = Some((suffix.current.clone(), self.rows));
+        self.rows += suffix.rows;
+        Ok(())
+    }
+
+    fn read_part(
+        &self,
+        path: &str,
+        columns: std::ops::Range<usize>,
+    ) -> Result<Vec<f64>, WorkingCacheError> {
+        let start = if self.current_is_raw {
+            self.raw_row_offset
+        } else {
+            0
+        };
+        let base_rows = self.extension.as_ref().map_or(self.rows, |(_, base)| *base);
+        let mut values = self
+            .current
+            .dataset(path)
+            .map_err(backend)?
+            .read_slice_2d::<f64, _>(s![start..start + base_rows, columns.clone()])
+            .map_err(backend)?
+            .into_raw_vec();
+        if let Some((suffix, _)) = &self.extension {
+            let extra = suffix
+                .dataset(path)
+                .map_err(backend)?
+                .read_slice_2d::<f64, _>(s![.., columns])
+                .map_err(backend)?;
+            values.extend(extra.into_raw_vec());
+        }
+        Ok(values)
+    }
+
     pub fn raw_path(&self) -> &Path {
         &self.raw_path
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     pub fn current_path(&self) -> &Path {
@@ -308,7 +381,7 @@ impl Hdf5WorkingStore {
             };
             generate_real_indexed(
                 &recipe.generator,
-                0..self.rows,
+                self.raw_row_offset..self.raw_row_offset + self.rows,
                 globals.iter().copied(),
                 self.metadata.operator_dimension,
             )
@@ -323,12 +396,7 @@ impl Hdf5WorkingStore {
             } else {
                 format!("working/{}/real", family_name(key.family))
             };
-            self.current
-                .dataset(&path)
-                .map_err(backend)?
-                .read_slice_2d::<f64, _>(s![0..self.rows, range.clone()])
-                .map_err(backend)?
-                .into_raw_vec()
+            self.read_part(&path, range)?
         };
         Ok(SketchBlock {
             rows: self.rows,
@@ -385,7 +453,7 @@ impl Hdf5WorkingStore {
             };
             generate_complex_indexed(
                 &recipe.generator,
-                0..self.rows,
+                self.raw_row_offset..self.raw_row_offset + self.rows,
                 globals.iter().copied(),
                 self.metadata.operator_dimension,
             )
@@ -400,14 +468,7 @@ impl Hdf5WorkingStore {
             } else {
                 format!("working/{}", family_name(key.family))
             };
-            let read = |part: &str| {
-                self.current
-                    .dataset(&format!("{root}/{part}"))
-                    .map_err(backend)?
-                    .read_slice_2d::<f64, _>(s![0..self.rows, range.clone()])
-                    .map_err(backend)
-                    .map(|array| array.into_raw_vec())
-            };
+            let read = |part: &str| self.read_part(&format!("{root}/{part}"), range.clone());
             read("real")?
                 .into_iter()
                 .zip(read("imag")?)
@@ -517,8 +578,8 @@ impl Hdf5WorkingStore {
         ))
     }
 
-    fn prune_checkpoints(&self) -> Result<(), WorkingCacheError> {
-        let Some(retain) = self.checkpoint_retention else {
+    pub fn prune_checkpoints(&self, retention: Option<usize>) -> Result<(), WorkingCacheError> {
+        let Some(retain) = retention else {
             return Ok(());
         };
         let mut files = fs::read_dir(&self.workspace)
@@ -663,9 +724,10 @@ impl Hdf5WorkingStore {
         self.current_path = published;
         self.active_columns = ordered;
         self.current_is_raw = false;
+        self.extension = None;
         self.generation = generation;
         self.reset_overlay()?;
-        self.prune_checkpoints()?;
+        self.prune_checkpoints(self.checkpoint_retention)?;
         Ok(generation)
     }
 
@@ -751,9 +813,10 @@ impl Hdf5WorkingStore {
         self.current_path = published;
         self.active_columns = ordered;
         self.current_is_raw = false;
+        self.extension = None;
         self.generation = generation;
         self.reset_overlay()?;
-        self.prune_checkpoints()?;
+        self.prune_checkpoints(self.checkpoint_retention)?;
         Ok(generation)
     }
 }

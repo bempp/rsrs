@@ -39,10 +39,14 @@ where
     cache: LruSketchCache<Item, Hdf5WorkingStore>,
     active: ActiveColumnMap,
     rows: usize,
+    available_rows: usize,
+    initial_raw_prefix: bool,
+    extension_directory: Option<tempfile::TempDir>,
     dimension: usize,
     block_columns: usize,
     has_z: bool,
     adaptive: Option<AdaptiveWorkspaceConfiguration>,
+    checkpoint_retention: Option<usize>,
 }
 
 impl<Item> Hdf5SampleWorkspace<Item>
@@ -56,14 +60,19 @@ where
         let block_columns = store.block_columns();
         let has_z = store.has_z();
         let active = ActiveColumnMap::new(store.active_columns().to_vec())?;
+        let initial_raw_prefix = store.current_path() == store.raw_path();
         Ok(Self {
             cache: LruSketchCache::new(store, budget_bytes),
             active,
             rows,
+            available_rows: rows,
+            initial_raw_prefix,
+            extension_directory: None,
             dimension,
             block_columns,
             has_z,
             adaptive: None,
+            checkpoint_retention: None,
         })
     }
 
@@ -86,7 +95,7 @@ where
     /// Retain at most this many compact checkpoints. `None` keeps all
     /// checkpoints; `Some(1)` is the disk-minimising resumable mode.
     pub fn set_checkpoint_retention(&mut self, retention: Option<usize>) {
-        self.cache.store_mut().set_checkpoint_retention(retention);
+        self.checkpoint_retention = retention.filter(|&count| count > 0);
     }
 
     fn grouped_columns(&self, global_columns: &[usize]) -> Result<GroupedColumns, SampleError> {
@@ -141,7 +150,9 @@ impl Hdf5SampleWorkspace<f64> {
                 "real workspace requested for a complex checkpoint".into(),
             ));
         }
-        Self::from_store(store, budget_bytes)
+        let mut result = Self::from_store(store, budget_bytes)?;
+        result.available_rows = rows;
+        Ok(result)
     }
 }
 
@@ -182,7 +193,9 @@ impl Hdf5SampleWorkspace<Complex64> {
                 "complex workspace requested for a real checkpoint".into(),
             ));
         }
-        Self::from_store(store, budget_bytes)
+        let mut result = Self::from_store(store, budget_bytes)?;
+        result.available_rows = rows;
+        Ok(result)
     }
 }
 
@@ -193,6 +206,66 @@ where
 {
     fn rows(&self) -> usize {
         self.rows
+    }
+
+    fn materialized_rows(&self) -> usize {
+        if self.initial_raw_prefix {
+            0
+        } else {
+            self.rows
+        }
+    }
+
+    fn available_rows(&self) -> usize {
+        self.available_rows
+    }
+
+    fn activate_prefix<F>(&mut self, requested: usize, replay: F) -> Result<(), SampleError>
+    where
+        F: FnOnce(&mut Self) -> Result<(), SampleError>,
+    {
+        if requested > self.available_rows {
+            return Err(SampleError::InsufficientRows {
+                requested,
+                available: self.available_rows,
+            });
+        }
+        if self.initial_raw_prefix {
+            self.cache
+                .store_mut()
+                .select_raw_rows(0, requested)
+                .map_err(sample_error)?;
+            self.rows = requested;
+            self.initial_raw_prefix = false;
+        } else if requested > self.rows {
+            self.cache.release_resident().map_err(sample_error)?;
+            let base = self.cache.store();
+            let directory = tempfile::Builder::new()
+                .prefix("row-replay-")
+                .tempdir_in(base.workspace_directory())
+                .map_err(|error| SampleError::Provider(error.to_string()))?;
+            let mut store = Hdf5WorkingStore::create(
+                base.raw_path(),
+                directory.path(),
+                requested,
+                self.block_columns,
+            )
+            .map_err(sample_error)?;
+            store
+                .select_raw_rows(self.rows, requested - self.rows)
+                .map_err(sample_error)?;
+            let mut suffix =
+                Self::from_store(store, self.cache.budget_bytes()).map_err(sample_error)?;
+            suffix.set_checkpoint_retention(Some(1));
+            replay(&mut suffix)?;
+            self.cache
+                .store_mut()
+                .attach_compact_suffix(suffix.cache.store())
+                .map_err(sample_error)?;
+            self.rows = requested;
+            self.extension_directory = Some(directory);
+        }
+        Ok(())
     }
 
     fn io_statistics(&self) -> WorkspaceIoStatistics {
@@ -235,15 +308,30 @@ where
         Ok(blocks)
     }
 
+    fn supports_row_windows(&self) -> bool {
+        true
+    }
+
     fn read_family_columns(
         &mut self,
         family: SampleFamily,
         rows: usize,
         global_columns: &[usize],
     ) -> Result<DynArray<Item, 2>, SampleError> {
-        if rows > self.rows {
+        self.read_family_window(family, 0, rows, global_columns)
+    }
+
+    fn read_family_window(
+        &mut self,
+        family: SampleFamily,
+        start: usize,
+        rows: usize,
+        global_columns: &[usize],
+    ) -> Result<DynArray<Item, 2>, SampleError> {
+        self.initial_raw_prefix = false;
+        if start > self.rows || rows > self.rows - start {
             return Err(SampleError::InsufficientRows {
-                requested: rows,
+                requested: start.saturating_add(rows),
                 available: self.rows,
             });
         }
@@ -264,7 +352,7 @@ where
                         }
                         for row in 0..rows {
                             result[[row, *output]] =
-                                block.values[row * block.global_columns.len() + *local];
+                                block.values[(start + row) * block.global_columns.len() + *local];
                         }
                     }
                     Ok::<_, SampleError>(())
@@ -281,7 +369,22 @@ where
         global_columns: &[usize],
         values: &DynArray<Item, 2>,
     ) -> Result<(), SampleError> {
-        if values.shape() != [rows, global_columns.len()] || rows > self.rows {
+        self.add_family_window(family, 0, rows, global_columns, values)
+    }
+
+    fn add_family_window(
+        &mut self,
+        family: SampleFamily,
+        start: usize,
+        rows: usize,
+        global_columns: &[usize],
+        values: &DynArray<Item, 2>,
+    ) -> Result<(), SampleError> {
+        self.initial_raw_prefix = false;
+        if values.shape() != [rows, global_columns.len()]
+            || start > self.rows
+            || rows > self.rows - start
+        {
             return Err(SampleError::InvalidShape(format!(
                 "LRU scatter shape {:?} does not match [{rows}, {}]",
                 values.shape(),
@@ -304,7 +407,7 @@ where
                             )));
                         }
                         for row in 0..rows {
-                            block.values[row * width + *local] += values[[row, *input]];
+                            block.values[(start + row) * width + *local] += values[[row, *input]];
                         }
                     }
                     Ok::<_, SampleError>(())
@@ -322,9 +425,22 @@ where
         self.cache
             .finish_level(level, active_global_columns)
             .map_err(sample_error)?;
+        self.extension_directory = None;
+        self.initial_raw_prefix = false;
         self.active = ActiveColumnMap::new(self.cache.store().active_columns().to_vec())
             .map_err(sample_error)?;
         Ok(())
+    }
+
+    fn checkpoint_generation(&self) -> Option<u64> {
+        Some(self.cache.store().generation())
+    }
+
+    fn level_committed(&mut self) -> Result<(), SampleError> {
+        self.cache
+            .store()
+            .prune_checkpoints(self.checkpoint_retention)
+            .map_err(sample_error)
     }
 
     fn resident_bytes(&self) -> u64 {

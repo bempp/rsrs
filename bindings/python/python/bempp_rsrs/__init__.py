@@ -86,6 +86,20 @@ def required_sample_rows(points: Any, options: Mapping[str, Any]) -> int:
     return int(_session_for(points, options).required_sample_rows)
 
 
+def initial_sample_rows(points: Any, options: Mapping[str, Any]) -> int:
+    """Ask for the fixed plan budget or the first active tolerance level."""
+    if options.get("rank", {}).get("type") == "fixed":
+        return required_sample_rows(points, options)
+    return int(_session_for(points, options).initial_sample_rows)
+
+
+def initial_sampling_request(points: Any, options: Mapping[str, Any]):
+    """Return plan levels, requesting level, active DOFs and requested rows."""
+    if str(options.get("planner_backend", "bempp")).lower() in {"tetraleaf", "tetra", "tetraleaf_octree"}:
+        return [], None, len(points), required_sample_rows(points, options)
+    return _session_for(points, options)._native.initial_sampling_request()
+
+
 def sample_plan(
     points: Any,
     options: Mapping[str, Any],
@@ -318,6 +332,10 @@ class _Session:
     def required_sample_rows(self) -> int:
         return self._native.required_sample_rows
 
+    @property
+    def initial_sample_rows(self) -> int:
+        return self._native.initial_sample_rows
+
     def level_sample_rows(self, minimum_rank: int = 1) -> list[int]:
         """Return the native planner's sample budget for each tree level."""
         method = getattr(self._native, "level_sample_rows", None)
@@ -409,6 +427,8 @@ __all__ = [
     "factorize",
     "required_sample_rows",
     "sample_plan",
+    "initial_sample_rows",
+    "initial_sampling_request",
     "RsrsSessionF64",
     "RsrsSessionF32",
     "RsrsSessionC64",

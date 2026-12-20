@@ -1,12 +1,13 @@
 //! Streaming reader for the versioned sketch-only HDF5 cache.
 
 use crate::{
-    digest_complex, digest_real, digest_recipe, generate_complex, generate_complex_indexed,
-    generate_real, generate_real_indexed, MetadataError, SampleCacheMetadata, ScalarKind,
+    digest_recipe, generate_complex, generate_complex_indexed, generate_real,
+    generate_real_indexed, MetadataError, SampleCacheMetadata, ScalarKind,
 };
 use hdf5::{types::VarLenUnicode, File};
 use ndarray::s;
 use num_complex::Complex64;
+use sha2::{Digest, Sha256};
 use std::{fmt, path::Path};
 
 const CACHE_KIND: &str = "rsrs_sketch_cache";
@@ -282,45 +283,19 @@ impl Hdf5SketchCache {
             .file
             .dataset("manifests/sha256")?
             .read_slice_2d::<u8, _>(s![index, .., ..])?;
-        let block = self.read_block(first, rows)?;
-        let actual = match block {
-            SketchBlock::Real {
-                y_sketch,
-                z_sketch,
-                columns,
-                ..
-            } => [
-                digest_recipe(&self.metadata.y_test, first, rows),
-                digest_real(first, rows, columns, &y_sketch),
-                self.metadata
-                    .z_test
-                    .as_ref()
-                    .map(|recipe| digest_recipe(recipe, first, rows))
-                    .unwrap_or([0; 32]),
-                z_sketch
-                    .as_ref()
-                    .map(|values| digest_real(first, rows, columns, values))
-                    .unwrap_or([0; 32]),
-            ],
-            SketchBlock::Complex {
-                y_sketch,
-                z_sketch,
-                columns,
-                ..
-            } => [
-                digest_recipe(&self.metadata.y_test, first, rows),
-                digest_complex(first, rows, columns, &y_sketch),
-                self.metadata
-                    .z_test
-                    .as_ref()
-                    .map(|recipe| digest_recipe(recipe, first, rows))
-                    .unwrap_or([0; 32]),
-                z_sketch
-                    .as_ref()
-                    .map(|values| digest_complex(first, rows, columns, values))
-                    .unwrap_or([0; 32]),
-            ],
-        };
+        let last = first
+            .checked_add(rows)
+            .filter(|last| *last <= self.committed_rows)
+            .ok_or_else(|| {
+                CacheError::Invalid("manifest rows exceed the committed cache".into())
+            })?;
+        let mut actual = [[0; 32]; 4];
+        actual[0] = digest_recipe(&self.metadata.y_test, first, rows);
+        actual[1] = self.sketch_digest("y", first, last)?;
+        if let Some(recipe) = &self.metadata.z_test {
+            actual[2] = digest_recipe(recipe, first, rows);
+            actual[3] = self.sketch_digest("z", first, last)?;
+        }
         let expected = expected.as_slice().ok_or_else(|| {
             CacheError::Invalid("manifest digest dataset is not contiguous".into())
         })?;
@@ -330,6 +305,48 @@ impl Hdf5SketchCache {
             )));
         }
         Ok(())
+    }
+
+    fn sketch_digest(
+        &self,
+        family: &str,
+        first: usize,
+        last: usize,
+    ) -> Result<[u8; 32], CacheError> {
+        let columns = self.metadata.operator_dimension;
+        let mut digest = Sha256::new();
+        for value in [first, last - first, columns] {
+            digest.update((value as u64).to_le_bytes());
+        }
+        let real = self.file.dataset(&format!("sketches/{family}/real"))?;
+        let imag = match self.metadata.scalar_kind {
+            ScalarKind::Real64 => None,
+            ScalarKind::Complex64 => Some(self.file.dataset(&format!("sketches/{family}/imag"))?),
+        };
+        // Preserve the canonical row-major real/imaginary byte order while
+        // bounding reads even when all rows are described by a single manifest.
+        let block_rows = (8 * 1024 * 1024 / columns.max(1) / 16).max(1);
+        for start in (first..last).step_by(block_rows) {
+            let stop = start.saturating_add(block_rows).min(last);
+            let re = real.read_slice_2d::<f64, _>(s![start..stop, ..])?;
+            if let Some(dataset) = &imag {
+                let im = dataset.read_slice_2d::<f64, _>(s![start..stop, ..])?;
+                if im.shape() != re.shape() {
+                    return Err(CacheError::Invalid(
+                        "real and imaginary sketch shapes differ".into(),
+                    ));
+                }
+                for (&r, &i) in re.iter().zip(im.iter()) {
+                    digest.update(r.to_le_bytes());
+                    digest.update(i.to_le_bytes());
+                }
+            } else {
+                for &r in &re {
+                    digest.update(r.to_le_bytes());
+                }
+            }
+        }
+        Ok(digest.finalize().into())
     }
 
     pub fn validate_quick(&self) -> Result<(), CacheError> {

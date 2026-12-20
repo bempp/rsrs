@@ -210,6 +210,9 @@ fn main() {
         regularization,
     };
     let options = SampledFactorizationOptions {
+        sample_use: rsrs_core::configuration::SampleUse::FullCache,
+        sample_oversampling: 8,
+        fail_if_insufficient: true,
         nullification: NullificationMethod::Projection {
             solver: RegularizedLeastSquaresMethod::Cholesky,
             regularization,

@@ -87,6 +87,9 @@ pub struct RegularizedLeastSquaresWorkspace<Item: MatrixId + Gemm> {
     /// immediately after the decomposition has retained its permutation and
     /// interpolation matrix.
     candidate: DynArray<Item, 2>,
+    pub(crate) last_nullification_seconds: f64,
+    pub(crate) last_id_seconds: f64,
+    pub(crate) last_block_extraction_seconds: f64,
     last_report: Option<RegularizedLeastSquaresReport<Item::Real>>,
 }
 
@@ -99,6 +102,9 @@ impl<Item: MatrixId + Gemm> Default for RegularizedLeastSquaresWorkspace<Item> {
             panel_a: DynArray::from_shape([0, 0]),
             panel_b: DynArray::from_shape([0, 0]),
             candidate: DynArray::from_shape([0, 0]),
+            last_nullification_seconds: 0.0,
+            last_id_seconds: 0.0,
+            last_block_extraction_seconds: 0.0,
             last_report: None,
         }
     }

@@ -23,6 +23,13 @@ pub struct LevelReport {
     pub elapsed_seconds: f64,
     #[serde(default)]
     pub maximum_sample_rows_used: usize,
+    /// Native minimum prefix required by the active boxes at this level.
+    #[serde(default)]
+    pub minimum_sample_rows_required: usize,
+    /// Rows by which the active prefix fell short when a user allowed an
+    /// under-budget run.
+    #[serde(default)]
+    pub sample_budget_shortfall: usize,
     #[serde(default)]
     pub minimum_rank: usize,
     #[serde(default)]
@@ -81,6 +88,13 @@ pub struct BatchReport {
     /// Largest union of global sample columns materialized by any tile.
     #[serde(default)]
     pub maximum_snapshot_columns: usize,
+    /// Elapsed kernel times summed over worker tasks, including uncompressed ID candidates.
+    #[serde(default)]
+    pub nullification_worker_seconds: f64,
+    #[serde(default)]
+    pub id_worker_seconds: f64,
+    #[serde(default)]
+    pub block_extraction_worker_seconds: f64,
     pub id_seconds: f64,
     pub id_update_seconds: f64,
     pub near_extraction_seconds: f64,
