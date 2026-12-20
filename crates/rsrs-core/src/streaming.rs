@@ -154,6 +154,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn snapshot_coefficients_round_trip_bit_for_bit() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = CheckpointStore::new(directory.path().join("coefficients.json"));
+        let coefficients = [0.40925716288050773_f64, -0.15409122646343953_f64];
+        store.write_payload(&coefficients).unwrap();
+        let restored: [f64; 2] = store.read_payload().unwrap();
+        assert_eq!(coefficients.map(f64::to_bits), restored.map(f64::to_bits));
+    }
+
+    #[test]
     fn checkpoint_round_trip_is_atomic_and_validated() {
         let directory = tempfile::tempdir().unwrap();
         let store = CheckpointStore::new(directory.path().join("checkpoint.json"));
