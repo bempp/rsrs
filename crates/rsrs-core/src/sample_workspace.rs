@@ -141,6 +141,11 @@ pub trait MutableSampleWorkspace<Item: RlstScalar> {
         Ok(())
     }
 
+    /// Location of the last compacted workspace for restart with a different storage budget.
+    fn checkpoint_path(&self) -> Option<&std::path::Path> {
+        None
+    }
+
     /// Generation of the last published working checkpoint, if this workspace persists one.
     fn checkpoint_generation(&self) -> Option<u64> {
         None

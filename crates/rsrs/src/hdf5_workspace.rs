@@ -432,6 +432,10 @@ where
         Ok(())
     }
 
+    fn checkpoint_path(&self) -> Option<&Path> {
+        Some(self.current_checkpoint())
+    }
+
     fn checkpoint_generation(&self) -> Option<u64> {
         Some(self.cache.store().generation())
     }

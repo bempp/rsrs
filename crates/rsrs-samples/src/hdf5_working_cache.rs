@@ -187,7 +187,14 @@ impl Hdf5WorkingStore {
         store.current_path = current_path;
         store.active_columns = globals;
         store.current_is_raw = false;
-        store.generation = 1;
+        // Never reuse an already published generation, including a workspace
+        // left behind by an interruption before its manifest was committed.
+        store.generation = fs::read_dir(&store.workspace)
+            .map_err(backend)?
+            .filter_map(Result::ok)
+            .filter_map(|entry| Self::checkpoint_generation(&entry.path()))
+            .max()
+            .unwrap_or(1);
         store.reset_overlay()?;
         Ok(store)
     }
@@ -578,6 +585,11 @@ impl Hdf5WorkingStore {
         ))
     }
 
+    fn checkpoint_generation(path: &Path) -> Option<u64> {
+        let name = path.file_name()?.to_str()?.strip_prefix("checkpoint_level_")?;
+        name.strip_suffix(".h5")?.rsplit_once("_generation_")?.1.parse().ok()
+    }
+
     pub fn prune_checkpoints(&self, retention: Option<usize>) -> Result<(), WorkingCacheError> {
         let Some(retain) = retention else {
             return Ok(());
@@ -593,14 +605,7 @@ impl Hdf5WorkingStore {
                     .unwrap_or(false)
             })
             .collect::<Vec<_>>();
-        files.sort_by_key(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .and_then(|name| name.rsplit("_generation_").next())
-                .and_then(|name| name.strip_suffix(".h5"))
-                .and_then(|value| value.parse::<u64>().ok())
-                .unwrap_or(0)
-        });
+        files.sort_by_key(|path| Self::checkpoint_generation(path).unwrap_or(0));
         let remove_count = files.len().saturating_sub(retain);
         for path in files.into_iter().take(remove_count) {
             fs::remove_file(path).map_err(backend)?;
@@ -905,6 +910,27 @@ mod tests {
             .write_scalar(&3)
             .unwrap();
         values
+    }
+
+    #[test]
+    fn resumed_generation_survives_retention() {
+        let directory = tempfile::tempdir().unwrap();
+        let raw = directory.path().join("raw.h5");
+        raw_cache(&raw);
+        let work = directory.path().join("run");
+        let store = Hdf5WorkingStore::create(&raw, &work, 3, 2).unwrap();
+        let mut cache = LruSketchCache::<f64, _>::new(store, 8192);
+        for level in [6, 5, 4] {
+            cache.finish_level(level, &[1, 2, 5]).unwrap();
+        }
+        let saved = cache.store().current_path().to_owned();
+        drop(cache);
+        let store = Hdf5WorkingStore::open_checkpoint(&raw, &work, saved, 3, 2).unwrap();
+        let mut resumed = LruSketchCache::<f64, _>::new(store, 8192);
+        resumed.finish_level(3, &[1, 5]).unwrap();
+        resumed.store().prune_checkpoints(Some(1)).unwrap();
+        assert_eq!(resumed.store().generation(), 4);
+        assert!(resumed.store().current_path().is_file());
     }
 
     #[test]

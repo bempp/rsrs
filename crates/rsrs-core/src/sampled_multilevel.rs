@@ -1275,6 +1275,34 @@ where
         Item::Real: Send + Sync,
         Workspace: MutableSampleWorkspace<Item>,
     {
+        let snapshot = std::env::var_os("RSRS_RESUME_FACTOR_SNAPSHOT").map(PathBuf::from);
+        let next = if snapshot.is_some() {
+            std::env::var("RSRS_RESUME_NEXT_LEVEL")
+                .ok().and_then(|value| value.parse().ok())
+                .ok_or_else(|| SampledCycleError::InvalidPlan("missing resume level position".into()))?
+        } else { 0 };
+        Self::factorize_workspace_from_checkpoint(workspace, sample_rows, plan, id_method,
+            options, rayon_threads, symmetry, snapshot.as_deref().map(|path| (path, next)))
+    }
+
+    /// Continue a prepared workspace from a matching factor snapshot and next plan position.
+    /// The caller can reopen the compact workspace with a different LRU size or tile width.
+    #[allow(clippy::too_many_arguments)]
+    pub fn factorize_workspace_from_checkpoint<Workspace>(
+        workspace: &mut Workspace,
+        sample_rows: usize,
+        plan: &FactorizationPlan,
+        id_method: IdMethod<Item::Real>,
+        options: SampledFactorizationOptions<Item>,
+        rayon_threads: usize,
+        symmetry: MatrixSymmetry,
+        resume: Option<(&std::path::Path, usize)>,
+    ) -> Result<(Self, FactorizationReport), SampledCycleError>
+    where
+        Item: Send + Sync + serde::Serialize,
+        Item::Real: Send + Sync,
+        Workspace: MutableSampleWorkspace<Item>,
+    {
         use rayon::prelude::*;
 
         if workspace.dimension() != plan.dimension {
@@ -1329,8 +1357,7 @@ where
         let mut active = vec![true; dimension];
         let mut cycles = Vec::new();
         let mut diagonal = Vec::new();
-        let resume_next_level = if let Some(path) = std::env::var_os("RSRS_RESUME_FACTOR_SNAPSHOT")
-        {
+        let resume_next_level = if let Some((path, next_level_position)) = resume {
             let snapshot = CheckpointStore::new(path)
                 .read_payload::<SampledMultilevelFactorizationSnapshot<Item>>()
                 .map_err(|error| SampledCycleError::InvalidPlan(error.to_string()))?;
@@ -1340,10 +1367,6 @@ where
                     snapshot.dimension, dimension
                 )));
             }
-            let next_level_position = std::env::var("RSRS_RESUME_NEXT_LEVEL")
-                .ok()
-                .and_then(|value| value.parse::<usize>().ok())
-                .unwrap_or(0);
             if next_level_position > plan.levels.len() {
                 return Err(SampledCycleError::InvalidPlan(format!(
                     "resume position {} exceeds the {} planned levels",
@@ -1460,6 +1483,7 @@ where
             let level_start = Instant::now();
             let active_before = active.iter().filter(|&&value| value).count();
             let cycles_before = cycles.len();
+            let reports_before_level = cycle_reports.len();
             if runtime_logging {
                 eprintln!(
                     "[rsrs][begin] level={} step={}/{} active_dofs={} available_rows={} batches={} rayon_threads={} boxes_with_child_ranks={}",
@@ -2093,7 +2117,7 @@ where
                 .filter_map(|(index, &is_active)| is_active.then_some(index))
                 .collect::<Vec<_>>();
             workspace.finish_level(planned_level.level, &active_columns)?;
-            let level_cycles = &cycle_reports[cycles_before..];
+            let level_cycles = &cycle_reports[reports_before_level..];
             let ranks = level_cycles
                 .iter()
                 .map(|report| report.skeleton_size)
@@ -2178,7 +2202,7 @@ where
                 checkpoint.factorization_seconds = total_start.elapsed().as_secs_f64();
                 checkpoint.resident_memory_bytes = process_memory.resident_bytes;
                 checkpoint.peak_resident_memory_bytes = process_memory.peak_resident_bytes;
-                checkpoint.workspace = Some("published_by_sample_workspace".to_string());
+                checkpoint.workspace = workspace.checkpoint_path().map(|path| path.to_string_lossy().into_owned());
                 checkpoint.workspace_generation = workspace.checkpoint_generation();
                 // Publish the factor state before the control checkpoint. The
                 // latter is the commit marker: a reader will never observe a
@@ -2230,7 +2254,7 @@ where
             workspace.level_committed()?;
             if runtime_logging {
                 if let Some(level) = level_reports.last() {
-                    let level_cycles = &cycle_reports[cycles_before..];
+                    let level_cycles = &cycle_reports[reports_before_level..];
                     let rank_stddev = if level_cycles.is_empty() {
                         0.0
                     } else {

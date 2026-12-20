@@ -801,21 +801,7 @@ macro_rules! binding {
             }
 
             fn load_factor_snapshot_native(&self, path: &str) -> PyResult<$factors> {
-                let factors = SampledMultilevelFactorization::load_snapshot(
-                    path,
-                    self.options.threads.rayon_threads,
-                )
-                .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
-                let report_json = serde_json::to_string_pretty(&serde_json::json!({
-                    "backend": "sampled_rsrs_snapshot",
-                    "dimension": self.plan.dimension,
-                    "snapshot_path": path,
-                }))
-                .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
-                Ok($factors {
-                    factors: $backend::Sampled(factors),
-                    report_json,
-                })
+                $factors::read_snapshot(path, self.options.threads.rayon_threads, self.plan.dimension)
             }
 
             #[cfg(all(feature = "hdf5-store", $hdf5))]
@@ -823,6 +809,7 @@ macro_rules! binding {
                 &self,
                 workspace: &mut Workspace,
                 rows: usize,
+                resume: Option<(&Path, usize)>,
             ) -> PyResult<$factors>
             where
                 Workspace: MutableSampleWorkspace<$item>,
@@ -837,7 +824,7 @@ macro_rules! binding {
                     plan.required_sample_rows = 0;
                 }
                 let (factors, report) = SampledMultilevelFactorization::
-                    factorize_planned_workspace_with_report_and_options(
+                    factorize_workspace_from_checkpoint(
                         workspace,
                         rows,
                         &plan,
@@ -845,6 +832,7 @@ macro_rules! binding {
                         self.factorization_options(),
                         self.options.threads.rayon_threads,
                         self.options.symmetry,
+                        resume,
                     )
                     .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
                 let report_json = serde_json::to_string_pretty(&report)
@@ -1080,6 +1068,10 @@ macro_rules! binding {
                 rows: Option<usize>,
                 checkpoint_retention: Option<usize>,
             ) -> PyResult<$factors> {
+                if !matches!((resume_current_path, resume_factor_snapshot, resume_next_level),
+                        (None, None, None) | (Some(_), Some(_), Some(_))) {
+                    return Err(PyValueError::new_err("workspace, factor snapshot and next level must be provided together"));
+                }
                 let cache = Hdf5SketchCache::open(path)
                     .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
                 if cache.metadata().operator_dimension != self.plan.dimension {
@@ -1130,11 +1122,9 @@ macro_rules! binding {
                     std::env::temp_dir().join(format!("rsrs-working-{}-{nonce}", std::process::id()))
                 });
                 py.allow_threads(move || {
-                    let mut workspace = if let (Some(current), Some(snapshot), Some(next_level)) =
+                    let mut workspace = if let (Some(current), Some(_), Some(_)) =
                         (resume_current_path, resume_factor_snapshot, resume_next_level)
                     {
-                        std::env::set_var("RSRS_RESUME_FACTOR_SNAPSHOT", snapshot);
-                        std::env::set_var("RSRS_RESUME_NEXT_LEVEL", next_level.to_string());
                         <$item as Hdf5WorkspaceScalar>::open_checkpoint_workspace(
                             &raw_path,
                             &workspace_path,
@@ -1151,11 +1141,9 @@ macro_rules! binding {
                     .map_err(PyRuntimeError::new_err)?;
                     <$item as Hdf5WorkspaceScalar>::configure_adaptive(&mut workspace, self.options.sampling.adaptive_workspace.clone());
                     <$item as Hdf5WorkspaceScalar>::configure_checkpoint_retention(&mut workspace, checkpoint_retention);
-                    let result = self.factorize_workspace(&mut workspace, rows);
-                    if resume_factor_snapshot.is_some() {
-                        std::env::remove_var("RSRS_RESUME_FACTOR_SNAPSHOT");
-                        std::env::remove_var("RSRS_RESUME_NEXT_LEVEL");
-                    }
+                    let resume = resume_factor_snapshot.zip(resume_next_level)
+                        .map(|(snapshot, next)| (Path::new(snapshot), next));
+                    let result = self.factorize_workspace(&mut workspace, rows, resume);
                     drop(workspace);
                     if result.is_ok() && cleanup_workspace {
                         std::fs::remove_dir_all(&workspace_path).map_err(|error| PyRuntimeError::new_err(format!(
@@ -1167,8 +1155,30 @@ macro_rules! binding {
             }
         }
 
+        impl $factors {
+            fn read_snapshot(path: &str, threads: usize, dimension: usize) -> PyResult<Self> {
+                let factors = SampledMultilevelFactorization::load_snapshot(path, threads)
+                    .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+                if factors.dimension() != dimension {
+                    return Err(PyValueError::new_err("factor snapshot dimension mismatch"));
+                }
+                let report_json = serde_json::json!({
+                    "backend": "sampled_rsrs_snapshot",
+                    "dimension": dimension,
+                    "snapshot_path": path,
+                }).to_string();
+                Ok(Self { factors: $backend::Sampled(factors), report_json })
+            }
+        }
+
         #[pymethods]
         impl $factors {
+            /// Load completed factors without reconstructing the octree or opening sketches.
+            #[staticmethod]
+            fn load_snapshot(py: Python<'_>, path: String, threads: usize, dimension: usize) -> PyResult<Self> {
+                py.allow_threads(move || Self::read_snapshot(&path, threads, dimension))
+            }
+
             #[getter]
             fn report_json(&self) -> &str {
                 &self.report_json

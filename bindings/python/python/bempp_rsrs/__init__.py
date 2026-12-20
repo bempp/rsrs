@@ -313,6 +313,22 @@ class RsrsFactorsC32(_Factors):
     pass
 
 
+def load_factor_snapshot(path: str | Path, *, dtype: Any, dimension: int,
+                         apply_threads: int = 1) -> _Factors:
+    """Restore standalone factors using the scalar type recorded by the experiment."""
+    dtype = np.dtype(dtype)
+    classes = {
+        np.dtype(np.float32): (_NativeRsrsFactorsF32, RsrsFactorsF32),
+        np.dtype(np.float64): (_NativeRsrsFactorsF64, RsrsFactorsF64),
+        np.dtype(np.complex64): (_NativeRsrsFactorsC32, RsrsFactorsC32),
+        np.dtype(np.complex128): (_NativeRsrsFactorsC64, RsrsFactorsC64),
+    }
+    native, wrapper = classes[dtype]
+    if dimension < 1 or apply_threads < 1:
+        raise ValueError("dimension and apply_threads must be positive")
+    return wrapper(native.load_snapshot(str(path), apply_threads, dimension), 1, dtype)
+
+
 class _Session:
     _native_type: type
     _factors_type: type[_Factors]
@@ -433,6 +449,7 @@ __all__ = [
     "RsrsSessionF32",
     "RsrsSessionC64",
     "RsrsSessionC32",
+    "load_factor_snapshot",
     "RsrsFactorsF32",
     "RsrsFactorsF64",
     "RsrsFactorsC32",
