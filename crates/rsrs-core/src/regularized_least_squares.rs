@@ -212,8 +212,7 @@ where
 /// `rhs <- rhs - A (A^H A + lambda I)^{-1} A^H rhs` in place.
 ///
 /// Unlike the coefficient-returning interface, this path retains the solved
-/// coefficients and product in worker-local storage and therefore avoids both
-/// temporary output copies.
+/// coefficients in worker-local storage and accumulates directly into the RHS.
 pub fn project_regularized_least_squares_with_workspace<Item>(
     a: &DynArray<Item, 2>,
     rhs: &mut DynArray<Item, 2>,
@@ -226,20 +225,7 @@ where
     Item::Real: Into<Item>,
 {
     solve_regularized_least_squares_into_workspace(a, rhs, regularization, method, workspace)?;
-    workspace.product = std::mem::replace(&mut workspace.product, DynArray::from_shape([0, 0]))
-        .mult_into_resize(
-            TransMode::NoTrans,
-            TransMode::NoTrans,
-            Item::one(),
-            a.r(),
-            workspace.projected_rhs.r(),
-            Item::zero(),
-        );
-    for column in 0..rhs.shape()[1] {
-        for row in 0..rhs.shape()[0] {
-            rhs[[row, column]] -= workspace.product[[row, column]];
-        }
-    }
+    subtract_projection(a, &workspace.projected_rhs, rhs, 0);
     Ok(workspace
         .last_report
         .expect("a successful least-squares projection stores a report"))
@@ -300,7 +286,10 @@ where
     workspace
         .projected_rhs
         .resize_in_place([columns, rhs_columns]);
-    let rhs_leading_dimension = rhs.shape()[0];
+    let [a_row_stride, a_leading_dimension] = a.stride();
+    let [rhs_row_stride, rhs_leading_dimension] = rhs.stride();
+    let [out_row_stride, out_leading_dimension] = workspace.projected_rhs.stride();
+    assert_eq!([a_row_stride, rhs_row_stride, out_row_stride], [1; 3]);
     let rhs_span = if rhs_columns == 0 {
         0
     } else {
@@ -314,37 +303,51 @@ where
         rows,
         Item::one(),
         a.data().expect("owned arrays have contiguous storage"),
-        1,
-        rows,
+        a_row_stride,
+        a_leading_dimension,
         &rhs.data().expect("owned arrays have contiguous storage")[first_row..first_row + rhs_span],
-        1,
+        rhs_row_stride,
         rhs_leading_dimension,
         Item::zero(),
         workspace
             .projected_rhs
             .data_mut()
             .expect("owned arrays have contiguous storage"),
-        1,
-        columns,
+        out_row_stride,
+        out_leading_dimension,
     );
     solve_normal_equations_with_projected_rhs(a, regularization, method, workspace)?;
-    workspace.product = std::mem::replace(&mut workspace.product, DynArray::from_shape([0, 0]))
-        .mult_into_resize(
-            TransMode::NoTrans,
-            TransMode::NoTrans,
-            Item::one(),
-            a.r(),
-            workspace.projected_rhs.r(),
-            Item::zero(),
-        );
-    for column in 0..rhs_columns {
-        for row in 0..rows {
-            rhs[[first_row + row, column]] -= workspace.product[[row, column]];
-        }
-    }
+    subtract_projection(a, &workspace.projected_rhs, rhs, first_row);
     Ok(workspace
         .last_report
         .expect("a successful least-squares projection stores a report"))
+}
+
+/// Accumulate the residual in the SIMD BLAS kernel. A row window retains the
+/// parent RHS leading dimension between columns.
+fn subtract_projection<Item: MatrixId + Gemm>(
+    a: &DynArray<Item, 2>,
+    coefficients: &DynArray<Item, 2>,
+    rhs: &mut DynArray<Item, 2>,
+    first_row: usize,
+) {
+    let [rows, inner] = a.shape();
+    let cols = rhs.shape()[1];
+    assert_eq!(coefficients.shape(), [inner, cols]);
+    assert!(first_row <= rhs.shape()[0] && rows <= rhs.shape()[0] - first_row);
+    if rows == 0 || cols == 0 || inner == 0 {
+        return;
+    }
+    let [sa, lda] = a.stride();
+    let [sb, ldb] = coefficients.stride();
+    let [sc, ldc] = rhs.stride();
+    assert_eq!([sa, sb, sc], [1; 3]);
+    let span = (cols - 1) * ldc + rows;
+    Item::gemm(
+        TransMode::NoTrans, TransMode::NoTrans, rows, cols, inner, -Item::one(),
+        a.data().unwrap(), sa, lda, coefficients.data().unwrap(), sb, ldb,
+        Item::one(), &mut rhs.data_mut().unwrap()[first_row..first_row + span], sc, ldc,
+    );
 }
 
 fn solve_regularized_least_squares_into_workspace<Item>(
@@ -440,11 +443,7 @@ where
         RegularizedLeastSquaresMethod::Lu => {
             // HERK/SYRK only forms the requested triangle. Pivoted LU reads
             // the complete matrix, so mirror the upper triangle once.
-            for column in 0..columns {
-                for row in column + 1..columns {
-                    normal[[row, column]] = normal[[column, row]].conj();
-                }
-            }
+            mirror_normal_triangle(normal);
             let owned = std::mem::replace(normal, DynArray::from_shape([0, 0]));
             let factors = LuDecomposition::from_owned(owned)?;
             factors.solve_in_place(TransMode::NoTrans, &mut workspace.projected_rhs)?;
@@ -467,6 +466,26 @@ where
         normal_diagonal_scale: diagonal_scale,
     });
     Ok(())
+}
+
+/// Fill the lower triangle for GETRF. Blocking keeps the source and
+/// destination cache lines close together during the conjugate transpose.
+fn mirror_normal_triangle<Item: rlst::RlstScalar>(normal: &mut DynArray<Item, 2>) {
+    let n = normal.shape()[0];
+    let stride = normal.stride()[1];
+    let data = normal.data_mut().unwrap();
+    const TILE: usize = 32;
+    for first_col in (0..n).step_by(TILE) {
+        let end_col = (first_col + TILE).min(n);
+        for first_row in (first_col..n).step_by(TILE) {
+            let end_row = (first_row + TILE).min(n);
+            for col in first_col..end_col {
+                for row in first_row.max(col + 1)..end_row {
+                    data[col * stride + row] = data[row * stride + col].conj();
+                }
+            }
+        }
+    }
 }
 
 fn maximum_column_squared_norm<Item>(a: &DynArray<Item, 2>) -> Item::Real

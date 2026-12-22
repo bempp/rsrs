@@ -134,21 +134,49 @@ pub trait SketchBlockStore<Item> {
     ) -> Result<u64, WorkingCacheError>;
 }
 
-struct ResidentBlock<Item> {
-    block: SketchBlock<Item>,
+/// Representation retained between accesses. The storage API always sees
+/// row-major sketch blocks, including when a numerical backend packs panels.
+pub trait ResidentSketchBlock<Item>: Sized {
+    fn from_storage(block: SketchBlock<Item>) -> Self;
+    fn bytes(&self) -> usize;
+    fn write_to<S: SketchBlockStore<Item>>(
+        &self,
+        store: &mut S,
+        key: BlockKey,
+    ) -> Result<(), WorkingCacheError>;
+}
+
+impl<Item> ResidentSketchBlock<Item> for SketchBlock<Item> {
+    fn from_storage(block: Self) -> Self {
+        block
+    }
+    fn bytes(&self) -> usize {
+        SketchBlock::bytes(self)
+    }
+    fn write_to<S: SketchBlockStore<Item>>(
+        &self,
+        store: &mut S,
+        key: BlockKey,
+    ) -> Result<(), WorkingCacheError> {
+        store.store_block(key, self)
+    }
+}
+
+struct ResidentBlock<Block> {
+    block: Block,
     dirty: bool,
     last_access: u64,
 }
 
-/// Byte-bounded LRU retaining only blocks used by the current factorization
-/// work. Dirty eviction is copy-on-write into the run overlay.
-pub struct LruSketchCache<Item, Store> {
+/// Byte-bounded LRU retaining only blocks used by the current factorization.
+pub struct LruSketchCache<Item, Store, Block = SketchBlock<Item>> {
+    scalar: std::marker::PhantomData<Item>,
     store: Store,
     budget_bytes: usize,
     resident_bytes: usize,
     peak_resident_bytes: usize,
     clock: u64,
-    blocks: HashMap<BlockKey, ResidentBlock<Item>>,
+    blocks: HashMap<BlockKey, ResidentBlock<Block>>,
     read_seconds: f64,
     write_seconds: f64,
     compaction_seconds: f64,
@@ -161,7 +189,16 @@ where
     Store: SketchBlockStore<Item>,
 {
     pub fn new(store: Store, budget_bytes: usize) -> Self {
+        Self::with_resident_layout(store, budget_bytes)
+    }
+}
+
+impl<Item, Store: SketchBlockStore<Item>, Block: ResidentSketchBlock<Item>>
+    LruSketchCache<Item, Store, Block>
+{
+    pub fn with_resident_layout(store: Store, budget_bytes: usize) -> Self {
         Self {
+            scalar: std::marker::PhantomData,
             store,
             budget_bytes,
             resident_bytes: 0,
@@ -252,7 +289,7 @@ where
         self.blocks.insert(
             key,
             ResidentBlock {
-                block,
+                block: Block::from_storage(block),
                 dirty: false,
                 last_access: self.clock,
             },
@@ -279,22 +316,23 @@ where
     fn evict(&mut self, key: BlockKey) -> Result<(), WorkingCacheError> {
         let resident = self
             .blocks
-            .remove(&key)
+            .get(&key)
             .expect("an LRU key selected from the map must exist");
         if resident.dirty {
             let started = std::time::Instant::now();
-            self.store.store_block(key, &resident.block)?;
+            resident.block.write_to(&mut self.store, key)?;
             self.write_seconds += started.elapsed().as_secs_f64();
             self.write_blocks += 1;
         }
         self.resident_bytes = self.resident_bytes.saturating_sub(resident.block.bytes());
+        self.blocks.remove(&key);
         Ok(())
     }
 
     pub fn with_block<ResultValue>(
         &mut self,
         key: BlockKey,
-        operation: impl FnOnce(&SketchBlock<Item>) -> ResultValue,
+        operation: impl FnOnce(&Block) -> ResultValue,
     ) -> Result<ResultValue, WorkingCacheError> {
         self.ensure_resident(key)?;
         Ok(operation(
@@ -305,7 +343,7 @@ where
     pub fn with_block_mut<ResultValue>(
         &mut self,
         key: BlockKey,
-        operation: impl FnOnce(&mut SketchBlock<Item>) -> ResultValue,
+        operation: impl FnOnce(&mut Block) -> ResultValue,
     ) -> Result<ResultValue, WorkingCacheError> {
         self.ensure_resident(key)?;
         let resident = self.blocks.get_mut(&key).expect("block is resident");
@@ -317,7 +355,7 @@ where
         for (key, resident) in &mut self.blocks {
             if resident.dirty {
                 let started = std::time::Instant::now();
-                self.store.store_block(*key, &resident.block)?;
+                resident.block.write_to(&mut self.store, *key)?;
                 self.write_seconds += started.elapsed().as_secs_f64();
                 self.write_blocks += 1;
                 resident.dirty = false;

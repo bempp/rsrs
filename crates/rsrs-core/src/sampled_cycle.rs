@@ -77,6 +77,7 @@ pub struct SampledSkeletonizationCycle<Item: MatrixId + Lapack> {
     lower_factor: Option<ElementaryFactor<Item>>,
     upper_factor: ComposedElementaryFactor<Item>,
     symmetry: MatrixSymmetry,
+    pub(crate) adjoint_id: bool,
 }
 
 /// Portable checkpoint representation of a completed sampled cycle. The
@@ -174,18 +175,11 @@ impl<Item: MatrixId + Lapack> PreparedSampledCycle<Item> {
                 "sample dimension differs from prepared cycle dimension".into(),
             ));
         }
-        self.id_factor
-            .apply_right_in_place(&mut samples.y_test, FactorMode::NoTrans, false);
-        self.id_factor
-            .apply_right_in_place(&mut samples.y_sketch, FactorMode::Transpose, true);
-        if let Some(z_test) = samples.z_test.as_mut() {
-            self.id_factor
-                .apply_right_in_place(z_test, FactorMode::NoTrans, false);
-        }
-        if let Some(z_sketch) = samples.z_sketch.as_mut() {
-            self.id_factor
-                .apply_right_in_place(z_sketch, FactorMode::Transpose, true);
-        }
+        update_id_samples(
+            &self.id_factor,
+            samples,
+            self.symmetry == MatrixSymmetry::Hermitian,
+        );
         Ok(())
     }
 }
@@ -196,7 +190,7 @@ where
 {
     pub(crate) fn snapshot(&self) -> SampledSkeletonizationCycleSnapshot<Item> {
         SampledSkeletonizationCycleSnapshot {
-            version: 1,
+            version: if self.adjoint_id { 2 } else { 1 },
             dimension: self.dimension,
             skeleton_indices: self.skeleton_indices.clone(),
             redundant_indices: self.redundant_indices.clone(),
@@ -221,7 +215,9 @@ where
     pub(crate) fn from_snapshot(
         snapshot: SampledSkeletonizationCycleSnapshot<Item>,
     ) -> Result<Self, SampledCycleError> {
-        if snapshot.version != 1 {
+        if snapshot.version != 1
+            && !(snapshot.version == 2 && snapshot.symmetry == MatrixSymmetry::Hermitian)
+        {
             return Err(SampledCycleError::InvalidPlan(format!(
                 "unsupported sampled cycle version {}",
                 snapshot.version
@@ -237,12 +233,10 @@ where
                 "sampled cycle diagonal payload has invalid shape".into(),
             ));
         }
-        let mut diagonal_block =
-            DynArray::<Item, 2>::from_shape([snapshot.diagonal_rows, snapshot.diagonal_columns]);
-        diagonal_block
-            .data_mut()
-            .expect("owned diagonal blocks are contiguous")
-            .copy_from_slice(&snapshot.diagonal_block);
+        let diagonal_block = DynArray::from_shape_and_vec(
+            [snapshot.diagonal_rows, snapshot.diagonal_columns],
+            snapshot.diagonal_block,
+        );
         let id_factor = ElementaryFactor::from_snapshot(snapshot.id_factor)
             .map_err(SampledCycleError::InvalidPlan)?;
         let lower_factor = snapshot
@@ -262,6 +256,7 @@ where
             lower_factor,
             upper_factor,
             symmetry: snapshot.symmetry,
+            adjoint_id: snapshot.version == 2,
         })
     }
 
@@ -510,6 +505,7 @@ where
             lower_factor,
             upper_factor,
             symmetry: prepared.symmetry,
+            adjoint_id: prepared.symmetry == MatrixSymmetry::Hermitian,
         })
     }
 
@@ -585,8 +581,9 @@ where
             rank_selection,
             id_method,
             SampledFactorizationOptions {
+                ram_workspace_policy: Default::default(),
                 sample_use: crate::configuration::SampleUse::FullCache,
-                sample_oversampling: 8,
+                sample_oversampling: 8.into(),
                 fail_if_insufficient: true,
                 nullification: NullificationMethod::Projection {
                     solver: least_squares,
@@ -716,6 +713,7 @@ where
             &skeleton_indices,
             &redundant_indices,
             &interpolation,
+            symmetry == MatrixSymmetry::Hermitian,
             &redundant_indices,
             &redundant_indices,
         );
@@ -725,6 +723,7 @@ where
             &skeleton_indices,
             &redundant_indices,
             &interpolation,
+            symmetry == MatrixSymmetry::Hermitian,
             &redundant_indices,
             &remaining_indices,
         );
@@ -748,6 +747,7 @@ where
                 &skeleton_indices,
                 &redundant_indices,
                 &interpolation,
+                false,
                 &redundant_indices,
                 &redundant_indices,
             );
@@ -757,6 +757,7 @@ where
                 &skeleton_indices,
                 &redundant_indices,
                 &interpolation,
+                false,
                 &redundant_indices,
                 &remaining_indices,
             );
@@ -792,6 +793,7 @@ where
             lower_factor,
             upper_factor,
             symmetry,
+            adjoint_id: symmetry == MatrixSymmetry::Hermitian,
         })
     }
 
@@ -834,7 +836,7 @@ where
         self.id_factor
             .apply_left_in_place(&mut result, FactorMode::NoTrans, true);
         self.id_factor
-            .apply_right_in_place(&mut result, FactorMode::Transpose, true);
+            .apply_right_in_place(&mut result, right_id_mode(self.adjoint_id), true);
         self.lower_left(&mut result, FactorMode::NoTrans, true)?;
         self.upper_factor
             .apply_right_in_place(&mut result, FactorMode::NoTrans, true)
@@ -855,7 +857,7 @@ where
         self.id_factor
             .apply_left_in_place(&mut result, FactorMode::NoTrans, false);
         self.id_factor
-            .apply_right_in_place(&mut result, FactorMode::Transpose, false);
+            .apply_right_in_place(&mut result, right_id_mode(self.adjoint_id), false);
         Ok(result)
     }
 
@@ -885,19 +887,7 @@ where
                 "sample dimension differs from cycle dimension".into(),
             ));
         }
-        // A1 = E^-1 A E^-T.
-        self.id_factor
-            .apply_right_in_place(&mut samples.y_test, FactorMode::NoTrans, false);
-        self.id_factor
-            .apply_right_in_place(&mut samples.y_sketch, FactorMode::Transpose, true);
-        if let Some(z_test) = samples.z_test.as_mut() {
-            self.id_factor
-                .apply_right_in_place(z_test, FactorMode::NoTrans, false);
-        }
-        if let Some(z_sketch) = samples.z_sketch.as_mut() {
-            self.id_factor
-                .apply_right_in_place(z_sketch, FactorMode::Transpose, true);
-        }
+        update_id_samples(&self.id_factor, samples, self.adjoint_id);
         Ok(())
     }
 
@@ -938,6 +928,11 @@ where
         mode: FactorMode,
         inverse: bool,
     ) -> IndexedLeftUpdate<Item> {
+        let mode = if mode == FactorMode::Transpose {
+            right_id_mode(self.adjoint_id)
+        } else {
+            mode
+        };
         self.id_factor.left_update(target, mode, inverse)
     }
     pub(crate) fn id_right_update(
@@ -946,6 +941,11 @@ where
         mode: FactorMode,
         inverse: bool,
     ) -> IndexedRightUpdate<Item> {
+        let mode = if mode == FactorMode::Transpose {
+            right_id_mode(self.adjoint_id)
+        } else {
+            mode
+        };
         self.id_factor.right_update(target, mode, inverse)
     }
     pub(crate) fn lower_left(
@@ -1063,6 +1063,46 @@ where
     }
 }
 
+/// The right interpolator is E^T for the transpose-based two-sided ID and
+/// for complex-symmetric matrices, and E^H for a Hermitian congruence.
+pub(crate) fn right_id_mode(adjoint: bool) -> FactorMode {
+    if adjoint {
+        FactorMode::Adjoint
+    } else {
+        FactorMode::Transpose
+    }
+}
+
+pub(crate) fn right_id_transposed_mode(adjoint: bool) -> FactorMode {
+    if adjoint {
+        FactorMode::Conjugate
+    } else {
+        FactorMode::NoTrans
+    }
+}
+
+fn update_id_samples<Item: MatrixId + Lapack>(
+    factor: &ElementaryFactor<Item>,
+    samples: &mut crate::sampled_id::SampleBlock<Item>,
+    adjoint: bool,
+) {
+    // With R the right interpolator, A' = E^-1 A R^-1. Row storage gives
+    // Ytest' = Ytest R^T, Ysketch' = Ysketch E^-T,
+    // Ztest' = Ztest E, and Zsketch' = Zsketch R^-1.
+    factor.apply_right_in_place(
+        &mut samples.y_test,
+        right_id_transposed_mode(adjoint),
+        false,
+    );
+    factor.apply_right_in_place(&mut samples.y_sketch, FactorMode::Transpose, true);
+    if let Some(test) = samples.z_test.as_mut() {
+        factor.apply_right_in_place(test, FactorMode::NoTrans, false);
+    }
+    if let Some(sketch) = samples.z_sketch.as_mut() {
+        factor.apply_right_in_place(sketch, right_id_mode(adjoint), true);
+    }
+}
+
 fn partner_mode(symmetry: MatrixSymmetry, mode: FactorMode) -> FactorMode {
     match (symmetry, mode) {
         (MatrixSymmetry::Symmetric, FactorMode::NoTrans) => FactorMode::Transpose,
@@ -1122,6 +1162,7 @@ fn transformed_block<Item: Lapack>(
     skeletons: &[usize],
     redundant: &[usize],
     interpolation: &DynArray<Item, 2>,
+    adjoint_id: bool,
     rows: &[usize],
     columns: &[usize],
 ) -> DynArray<Item, 2> {
@@ -1151,7 +1192,13 @@ fn transformed_block<Item: Lapack>(
                                     [[block_positions.target[&row_skeleton], skeleton_column]];
                         }
                     }
-                    value -= transformed_row_skeleton * interpolation[[column_redundant, s]];
+                    let coefficient = interpolation[[column_redundant, s]];
+                    value -= transformed_row_skeleton
+                        * if adjoint_id {
+                            coefficient.conj()
+                        } else {
+                            coefficient
+                        };
                 }
             }
             result[[local_row, local_column]] = value;
@@ -1173,12 +1220,7 @@ fn transpose_copy<Item: Lapack>(source: &DynArray<Item, 2>) -> DynArray<Item, 2>
 }
 
 fn transpose_copy_into<Item: Lapack>(source: &DynArray<Item, 2>, result: &mut DynArray<Item, 2>) {
-    assert_eq!(result.shape(), [source.shape()[1], source.shape()[0]]);
-    for row in 0..source.shape()[0] {
-        for column in 0..source.shape()[1] {
-            result[[column, row]] = source[[row, column]];
-        }
-    }
+    crate::elementary_factor::transpose_panel_into(source, result, false);
 }
 
 #[cfg(test)]
@@ -1282,8 +1324,9 @@ mod tests {
                 IdRankSelection::Fixed(2),
                 IdMethod::Rrqr,
                 SampledFactorizationOptions {
+                    ram_workspace_policy: Default::default(),
                     sample_use: crate::configuration::SampleUse::FullCache,
-                    sample_oversampling: 8,
+                    sample_oversampling: 8.into(),
                     fail_if_insufficient: true,
                     nullification: NullificationMethod::Projection {
                         solver: RegularizedLeastSquaresMethod::Cholesky,

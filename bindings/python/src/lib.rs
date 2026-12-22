@@ -448,7 +448,7 @@ fn plan(
 
 #[cfg(feature = "tetraleaf")]
 #[pyfunction]
-#[pyo3(signature = (points, maximum_level, max_fine_keys, minimum_level, rank, oversampling=8, minimum_rows=0))]
+#[pyo3(signature = (points, maximum_level, max_fine_keys, minimum_level, rank, oversampling=8, minimum_rows=0, legacy_percentage=false))]
 fn tetraleaf_fixed_rank_sample_rows(
     points: PyReadonlyArray2<'_, f64>,
     maximum_level: usize,
@@ -457,6 +457,7 @@ fn tetraleaf_fixed_rank_sample_rows(
     rank: usize,
     oversampling: usize,
     minimum_rows: usize,
+    legacy_percentage: bool,
 ) -> PyResult<usize> {
     let coordinates = points.as_array();
     if coordinates.shape().len() != 2 || coordinates.shape()[1] != 3 {
@@ -502,7 +503,7 @@ fn tetraleaf_fixed_rank_sample_rows(
         &fine_keys,
         minimum_level,
         rank,
-        oversampling,
+        if legacy_percentage { rsrs_core::configuration::Oversampling::Percentage { legacy_percentage: oversampling } } else { oversampling.into() },
         minimum_rows,
         FixedRankSamplingMode::PerLevel,
         BatchingStrategy::ConservativeDisjointNearFields,
@@ -525,6 +526,11 @@ where
 {
     let view = source.as_array();
     let (rows, columns) = view.dim();
+    if view.t().is_standard_layout() {
+        if let Some(flat) = view.as_slice_memory_order() {
+            return DynArray::from_shape_and_vec([rows, columns], flat.to_vec());
+        }
+    }
     let mut result = DynArray::<Item, 2>::from_shape([rows, columns]);
     const TILE: usize = 32;
     for row_start in (0..rows).step_by(TILE) {
@@ -552,24 +558,27 @@ fn numpy_array<'py, Item: RlstScalar + numpy::Element>(
 }
 
 trait CanonicalTestScalar: RlstScalar {
+    const DEFAULT_DISTRIBUTION: TestDistribution;
     fn generate_tests(
-        seed: u64,
-        family: TestFamily,
+        spec: &GeneratorSpec,
+        first_row: usize,
         rows: usize,
         columns: usize,
     ) -> Result<Vec<Self>, String>;
 }
 
 impl CanonicalTestScalar for f64 {
+    const DEFAULT_DISTRIBUTION: TestDistribution = TestDistribution::Gaussian;
+
     fn generate_tests(
-        seed: u64,
-        family: TestFamily,
+        spec: &GeneratorSpec,
+        first_row: usize,
         rows: usize,
         columns: usize,
     ) -> Result<Vec<Self>, String> {
         generate_real(
-            &GeneratorSpec::new(seed, family, TestDistribution::Gaussian),
-            0,
+            spec,
+            first_row,
             rows,
             columns,
         )
@@ -578,15 +587,17 @@ impl CanonicalTestScalar for f64 {
 }
 
 impl CanonicalTestScalar for f32 {
+    const DEFAULT_DISTRIBUTION: TestDistribution = TestDistribution::Gaussian;
+
     fn generate_tests(
-        seed: u64,
-        family: TestFamily,
+        spec: &GeneratorSpec,
+        first_row: usize,
         rows: usize,
         columns: usize,
     ) -> Result<Vec<Self>, String> {
         generate_real(
-            &GeneratorSpec::new(seed, family, TestDistribution::Gaussian),
-            0,
+            spec,
+            first_row,
             rows,
             columns,
         )
@@ -596,15 +607,17 @@ impl CanonicalTestScalar for f32 {
 }
 
 impl CanonicalTestScalar for Complex64 {
+    const DEFAULT_DISTRIBUTION: TestDistribution = TestDistribution::CircularComplexGaussian;
+
     fn generate_tests(
-        seed: u64,
-        family: TestFamily,
+        spec: &GeneratorSpec,
+        first_row: usize,
         rows: usize,
         columns: usize,
     ) -> Result<Vec<Self>, String> {
         generate_complex(
-            &GeneratorSpec::new(seed, family, TestDistribution::CircularComplexGaussian),
-            0,
+            spec,
+            first_row,
             rows,
             columns,
         )
@@ -613,15 +626,17 @@ impl CanonicalTestScalar for Complex64 {
 }
 
 impl CanonicalTestScalar for Complex32 {
+    const DEFAULT_DISTRIBUTION: TestDistribution = TestDistribution::CircularComplexGaussian;
+
     fn generate_tests(
-        seed: u64,
-        family: TestFamily,
+        spec: &GeneratorSpec,
+        first_row: usize,
         rows: usize,
         columns: usize,
     ) -> Result<Vec<Self>, String> {
         generate_complex(
-            &GeneratorSpec::new(seed, family, TestDistribution::CircularComplexGaussian),
-            0,
+            spec,
+            first_row,
             rows,
             columns,
         )
@@ -636,19 +651,22 @@ impl CanonicalTestScalar for Complex32 {
 }
 
 fn canonical_test_array<Item: CanonicalTestScalar>(
-    seed: u64,
-    family: TestFamily,
+    spec: &GeneratorSpec,
     rows: usize,
     columns: usize,
 ) -> Result<DynArray<Item, 2>, String> {
-    let values = Item::generate_tests(seed, family, rows, columns)?;
     let mut result = DynArray::<Item, 2>::from_shape([rows, columns]);
+    if rows == 0 {
+        Item::generate_tests(spec, 0, 0, columns)?;
+    }
     const TILE: usize = 32;
     for row_start in (0..rows).step_by(TILE) {
+        let count = TILE.min(rows - row_start);
+        let values = Item::generate_tests(spec, row_start, count, columns)?;
         for column_start in (0..columns).step_by(TILE) {
             for row in row_start..(row_start + TILE).min(rows) {
                 for column in column_start..(column_start + TILE).min(columns) {
-                    result[[row, column]] = values[row * columns + column];
+                    result[[row, column]] = values[(row - row_start) * columns + column];
                 }
             }
         }
@@ -734,6 +752,7 @@ macro_rules! binding {
                     },
                 };
                 SampledFactorizationOptions {
+                    ram_workspace_policy: self.options.sampling.ram_workspace_policy,
                     sample_use: self.options.sampling.sample_use,
                     sample_oversampling: self.options.sampling.oversampling,
                     fail_if_insufficient: self.options.sampling.fail_if_insufficient,
@@ -941,7 +960,7 @@ macro_rules! binding {
                 py.allow_threads(move || self.load_factor_snapshot_native(&path))
             }
 
-            #[pyo3(signature = (y_test, y_sketch, z_test=None, z_sketch=None))]
+            #[pyo3(signature = (y_test, y_sketch, z_test=None, z_sketch=None, *, z_adjoint=false))]
             fn factorize(
                 &self,
                 py: Python<'_>,
@@ -949,6 +968,7 @@ macro_rules! binding {
                 y_sketch: PyReadonlyArray2<'_, $item>,
                 z_test: Option<PyReadonlyArray2<'_, $item>>,
                 z_sketch: Option<PyReadonlyArray2<'_, $item>>,
+                z_adjoint: bool,
             ) -> PyResult<$factors> {
                 let block = SampleBlock {
                     y_test: array(y_test),
@@ -956,13 +976,14 @@ macro_rules! binding {
                     z_test: z_test.map(array),
                     z_sketch: z_sketch.map(array),
                 };
-                py.allow_threads(move || self.factorize_block(block, ZMode::Transpose))
+                let mode = if z_adjoint { ZMode::Adjoint } else { ZMode::Transpose };
+                py.allow_threads(move || self.factorize_block(block, mode))
             }
 
             /// Factorize from stored sketches and deterministic generator
             /// recipes. Dense test matrices are regenerated in Rust and never
             /// need to be written to the cache.
-            #[pyo3(signature = (y_sketch, y_seed, z_sketch=None, z_seed=None, z_adjoint=false))]
+            #[pyo3(signature = (y_sketch, y_seed, z_sketch=None, z_seed=None, z_adjoint=false, *, distribution=None, sparse_inverse_density=8, generator_version=GENERATOR_VERSION))]
             fn factorize_sketches(
                 &self,
                 py: Python<'_>,
@@ -971,6 +992,9 @@ macro_rules! binding {
                 z_sketch: Option<PyReadonlyArray2<'_, $item>>,
                 z_seed: Option<u64>,
                 z_adjoint: bool,
+                distribution: Option<&str>,
+                sparse_inverse_density: u32,
+                generator_version: u32,
             ) -> PyResult<$factors> {
                 if z_sketch.is_some() != z_seed.is_some() {
                     return Err(PyRuntimeError::new_err(
@@ -980,7 +1004,14 @@ macro_rules! binding {
                 let y_sketch = array(y_sketch);
                 let rows = y_sketch.shape()[0];
                 let columns = y_sketch.shape()[1];
-                let y_test = canonical_test_array::<$item>(y_seed, TestFamily::Y, rows, columns)
+                let distribution = match distribution {
+                    Some(name) => test_distribution(name)?,
+                    None => <$item as CanonicalTestScalar>::DEFAULT_DISTRIBUTION,
+                };
+                let recipe = |seed, family| GeneratorSpec {
+                    version: generator_version, seed, family, distribution, sparse_inverse_density,
+                };
+                let y_test = canonical_test_array::<$item>(&recipe(y_seed, TestFamily::Y), rows, columns)
                     .map_err(PyRuntimeError::new_err)?;
                 let (z_test, z_sketch) = match (z_seed, z_sketch) {
                     (Some(seed), Some(sketch)) => {
@@ -991,7 +1022,7 @@ macro_rules! binding {
                             ));
                         }
                         let test =
-                            canonical_test_array::<$item>(seed, TestFamily::Z, rows, columns)
+                            canonical_test_array::<$item>(&recipe(seed, TestFamily::Z), rows, columns)
                                 .map_err(PyRuntimeError::new_err)?;
                         (Some(test), Some(sketch))
                     }

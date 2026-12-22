@@ -20,7 +20,8 @@ def _matrix(name: str, value: Any) -> np.ndarray:
         raise ValueError(f"{name} must be a matrix, got {array.shape}")
     if not np.issubdtype(array.dtype, np.number):
         raise TypeError(f"{name} must have numeric dtype")
-    return np.ascontiguousarray(array)
+    # PyO3 accepts strided arrays and packs them directly into RLST storage.
+    return array
 
 
 @dataclass(frozen=True)
@@ -39,6 +40,7 @@ class SampleBundle:
     z_convention: SampleConvention = SampleConvention.TRANSPOSE
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "z_convention", SampleConvention(self.z_convention))
         object.__setattr__(self, "y_test", _matrix("y_test", self.y_test))
         object.__setattr__(self, "y_sketch", _matrix("y_sketch", self.y_sketch))
         if self.z_test is not None:

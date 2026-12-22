@@ -19,7 +19,7 @@ pub fn fixed_rank_plan_from_octree<C: CommunicatorCollectives>(
     tree: &Octree<'_, C>,
     minimum_level: usize,
     rank: usize,
-    oversampling: usize,
+    oversampling: impl Into<rsrs_core::configuration::Oversampling>,
 ) -> FactorizationPlan {
     fixed_rank_plan_from_octree_with_options(
         tree,
@@ -35,7 +35,7 @@ pub fn fixed_rank_plan_from_octree_with_options<C: CommunicatorCollectives>(
     tree: &Octree<'_, C>,
     minimum_level: usize,
     rank: usize,
-    oversampling: usize,
+    oversampling: impl Into<rsrs_core::configuration::Oversampling>,
     sampling_mode: FixedRankSamplingMode,
     batching_strategy: BatchingStrategy,
 ) -> FactorizationPlan {
@@ -54,7 +54,7 @@ pub fn fixed_rank_plan_from_octree_with_budget_options<C: CommunicatorCollective
     tree: &Octree<'_, C>,
     minimum_level: usize,
     rank: usize,
-    oversampling: usize,
+    oversampling: impl Into<rsrs_core::configuration::Oversampling>,
     minimum_rows: usize,
     sampling_mode: FixedRankSamplingMode,
     batching_strategy: BatchingStrategy,

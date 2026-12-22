@@ -67,6 +67,7 @@ class RsrsSession:
         ):
             raise TypeError("RSRS Python sessions support float32, float64, complex64, and complex128")
         mapping = options.to_json_mapping() if isinstance(options, RsrsOptions) else dict(options)
+        mapping.pop("dtype", None)  # The selected native scalar class carries the dtype.
         self._symmetry = str(mapping.get("symmetry", "general")).lower()
         native_type = {
             np.dtype(np.float32): RsrsSessionF32,
@@ -101,8 +102,6 @@ class RsrsSession:
         samples.validate(require_z=self.requires_z)
         if samples.dimension != self.dimension:
             raise ValueError(f"sample dimension {samples.dimension} does not match {self.dimension}")
-        if samples.z_convention is not SampleConvention.TRANSPOSE:
-            raise ValueError("the current native RSRS sample path requires algebraic-transpose Z samples")
         self._started = True
         try:
             native = self._native.factorize(
@@ -110,6 +109,7 @@ class RsrsSession:
                 samples.y_sketch,
                 samples.z_test,
                 samples.z_sketch,
+                z_adjoint=samples.z_convention == SampleConvention.ADJOINT,
             )
         except RuntimeError as exc:
             request = _request_from_error(str(exc), samples.rows)

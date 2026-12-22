@@ -61,7 +61,7 @@ pub fn fixed_rank_plan_from_tetraleaf<C: CommunicatorCollectives>(
     fine_keys_in_operator_order: &[MortonKey],
     minimum_level: usize,
     rank: usize,
-    oversampling: usize,
+    oversampling: impl Into<rsrs_core::configuration::Oversampling>,
 ) -> Result<FactorizationPlan, TetraleafAdapterError> {
     fixed_rank_plan_from_tetraleaf_with_options(
         tree,
@@ -81,7 +81,7 @@ pub fn fixed_rank_plan_from_tetraleaf_with_options<C: CommunicatorCollectives>(
     fine_keys_in_operator_order: &[MortonKey],
     minimum_level: usize,
     rank: usize,
-    oversampling: usize,
+    oversampling: impl Into<rsrs_core::configuration::Oversampling>,
     sampling_mode: FixedRankSamplingMode,
     batching_strategy: BatchingStrategy,
 ) -> Result<FactorizationPlan, TetraleafAdapterError> {
@@ -103,7 +103,7 @@ pub fn fixed_rank_plan_from_tetraleaf_with_budget_options<C: CommunicatorCollect
     fine_keys_in_operator_order: &[MortonKey],
     minimum_level: usize,
     rank: usize,
-    oversampling: usize,
+    oversampling: impl Into<rsrs_core::configuration::Oversampling>,
     minimum_rows: usize,
     sampling_mode: FixedRankSamplingMode,
     batching_strategy: BatchingStrategy,

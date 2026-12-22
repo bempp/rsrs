@@ -10,8 +10,8 @@ use rsrs_core::{
 use rsrs_samples::{
     hdf5_working_cache::Hdf5WorkingStore,
     working_cache::{
-        ActiveColumnMap, BlockKey, LruSketchCache, SketchBlockStore, WorkingCacheError,
-        WorkingFamily,
+        ActiveColumnMap, BlockKey, LruSketchCache, ResidentSketchBlock, SketchBlock,
+        SketchBlockStore, WorkingCacheError, WorkingFamily,
     },
     ScalarKind,
 };
@@ -32,11 +32,72 @@ fn working_family(family: SampleFamily) -> WorkingFamily {
 
 type GroupedColumns = BTreeMap<usize, Vec<(usize, usize, usize)>>;
 
-pub struct Hdf5SampleWorkspace<Item>
+struct ResidentPanel<Item: RlstScalar> {
+    global_columns: Vec<usize>,
+    values: DynArray<Item, 2>,
+}
+
+// This conversion happens once on admission and once on dirty writeback.
+// On cache hits each sample window is contiguous within a requested column.
+impl<Item: RlstScalar> ResidentSketchBlock<Item> for ResidentPanel<Item> {
+    fn from_storage(block: SketchBlock<Item>) -> Self {
+        let rows = block.rows;
+        let columns = block.global_columns.len();
+        let mut values = DynArray::from_shape([rows, columns]);
+        let output = values.data_mut().expect("owned panel is contiguous");
+        for first in (0..rows).step_by(32) {
+            for col_start in (0..columns).step_by(32) {
+                for column in col_start..(col_start + 32).min(columns) {
+                    for row in first..(first + 32).min(rows) {
+                        output[column * rows + row] = block.values[row * columns + column];
+                    }
+                }
+            }
+        }
+        Self {
+            global_columns: block.global_columns,
+            values,
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        self.values.number_of_elements() * std::mem::size_of::<Item>()
+            + self.global_columns.len() * std::mem::size_of::<usize>()
+    }
+
+    fn write_to<S: SketchBlockStore<Item>>(
+        &self,
+        store: &mut S,
+        key: BlockKey,
+    ) -> Result<(), WorkingCacheError> {
+        let [rows, columns] = self.values.shape();
+        let mut values = vec![Item::zero(); rows * columns];
+        let input = self.values.data().expect("owned panel is contiguous");
+        for first in (0..rows).step_by(32) {
+            for col_start in (0..columns).step_by(32) {
+                for column in col_start..(col_start + 32).min(columns) {
+                    for row in first..(first + 32).min(rows) {
+                        values[row * columns + column] = input[column * rows + row];
+                    }
+                }
+            }
+        }
+        store.store_block(
+            key,
+            &SketchBlock {
+                rows,
+                global_columns: self.global_columns.clone(),
+                values,
+            },
+        )
+    }
+}
+
+pub struct Hdf5SampleWorkspace<Item: RlstScalar>
 where
     Hdf5WorkingStore: SketchBlockStore<Item>,
 {
-    cache: LruSketchCache<Item, Hdf5WorkingStore>,
+    cache: LruSketchCache<Item, Hdf5WorkingStore, ResidentPanel<Item>>,
     active: ActiveColumnMap,
     rows: usize,
     available_rows: usize,
@@ -62,7 +123,7 @@ where
         let active = ActiveColumnMap::new(store.active_columns().to_vec())?;
         let initial_raw_prefix = store.current_path() == store.raw_path();
         Ok(Self {
-            cache: LruSketchCache::new(store, budget_bytes),
+            cache: LruSketchCache::with_resident_layout(store, budget_bytes),
             active,
             rows,
             available_rows: rows,
@@ -344,16 +405,18 @@ where
             };
             self.cache
                 .with_block(key, |block| {
-                    for (output, global, local) in &requested {
-                        if block.global_columns.get(*local) != Some(global) {
+                    let stride = block.values.stride()[1];
+                    let data = block.values.data().expect("resident panel is contiguous");
+                    let out = result.data_mut().expect("gather output is contiguous");
+                    for &(output, global, local) in &requested {
+                        if block.global_columns.get(local) != Some(&global) {
                             return Err(SampleError::Provider(format!(
-                                "column {global} is absent from resident block {block_id} at local position {local}"
+                                "invalid local position for column {global} in block {block_id}"
                             )));
                         }
-                        for row in 0..rows {
-                            result[[row, *output]] =
-                                block.values[(start + row) * block.global_columns.len() + *local];
-                        }
+                        let offset = local * stride + start;
+                        out[output * rows..(output + 1) * rows]
+                            .copy_from_slice(&data[offset..offset + rows]);
                     }
                     Ok::<_, SampleError>(())
                 })
@@ -380,39 +443,60 @@ where
         global_columns: &[usize],
         values: &DynArray<Item, 2>,
     ) -> Result<(), SampleError> {
+        self.add_family_windows(family, start, rows, &[(global_columns, values)])
+    }
+
+    fn add_family_windows(
+        &mut self,
+        family: SampleFamily,
+        start: usize,
+        rows: usize,
+        updates: &[(&[usize], &DynArray<Item, 2>)],
+    ) -> Result<(), SampleError> {
         self.initial_raw_prefix = false;
-        if values.shape() != [rows, global_columns.len()]
-            || start > self.rows
-            || rows > self.rows - start
-        {
-            return Err(SampleError::InvalidShape(format!(
-                "LRU scatter shape {:?} does not match [{rows}, {}]",
-                values.shape(),
-                global_columns.len()
-            )));
+        if start > self.rows || rows > self.rows - start {
+            return Err(SampleError::InvalidShape("LRU scatter exceeds row window".into()));
         }
-        let grouped = self.grouped_columns(global_columns)?;
+        // A physical cache block is acquired once per wave. Push additions
+        // in plan order, including duplicate destination columns.
+        let mut grouped = BTreeMap::<usize, Vec<(usize, usize, &[Item])>>::new();
+        for &(columns, values) in updates {
+            if values.shape() != [rows, columns.len()] {
+                return Err(SampleError::InvalidShape(format!(
+                    "LRU scatter shape {:?} does not match [{rows}, {}]",
+                    values.shape(), columns.len()
+                )));
+            }
+            let input = values.data().expect("delta is contiguous");
+            let stride = values.stride()[1];
+            for (col, &global) in columns.iter().enumerate() {
+                let local = self.active.local(global).ok_or_else(|| {
+                    SampleError::Provider(format!("global sample column {global} is not active"))
+                })?;
+                grouped.entry(local / self.block_columns).or_default().push((
+                    global, local % self.block_columns,
+                    &input[col * stride..col * stride + rows],
+                ));
+            }
+        }
         for (block_id, requested) in grouped {
-            let key = BlockKey {
-                family: working_family(family),
-                block: block_id,
-            };
-            self.cache
-                .with_block_mut(key, |block| {
-                    let width = block.global_columns.len();
-                    for (input, global, local) in &requested {
-                        if block.global_columns.get(*local) != Some(global) {
-                            return Err(SampleError::Provider(format!(
-                                "column {global} is absent from resident block {block_id} at local position {local}"
-                            )));
-                        }
-                        for row in 0..rows {
-                            block.values[(start + row) * width + *local] += values[[row, *input]];
-                        }
+            let key = BlockKey { family: working_family(family), block: block_id };
+            self.cache.with_block_mut(key, |block| {
+                let stride = block.values.stride()[1];
+                let data = block.values.data_mut().expect("resident panel is contiguous");
+                for (global, local, delta) in requested {
+                    if block.global_columns.get(local) != Some(&global) {
+                        return Err(SampleError::Provider(format!(
+                            "invalid local position for column {global} in block {block_id}"
+                        )));
                     }
-                    Ok::<_, SampleError>(())
-                })
-                .map_err(sample_error)??;
+                    let offset = local * stride + start;
+                    for (dest, delta) in data[offset..offset + rows].iter_mut().zip(delta) {
+                        *dest += *delta;
+                    }
+                }
+                Ok::<_, SampleError>(())
+            }).map_err(sample_error)??;
         }
         Ok(())
     }

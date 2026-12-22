@@ -6,11 +6,11 @@
 //! of the factorization kernel while preserving historical RSRS scheduling.
 
 use crate::{
-    configuration::{ParentRankPolicy, RankSelection},
+    configuration::{Oversampling, ParentRankPolicy, RankSelection},
     sampled_multilevel::SampledCyclePlan,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -92,10 +92,10 @@ impl FactorizationPlan {
     /// rows once a larger tolerance-selected rank is observed.
     pub fn level_sample_row_lower_bounds(
         &self,
-        oversampling: usize,
+        oversampling: impl Into<Oversampling>,
         minimum_rank: usize,
     ) -> Vec<usize> {
-        let padding = round_up_to_multiple_of_five(oversampling);
+        let oversampling = oversampling.into();
         let mut budgets = self
             .levels
             .iter()
@@ -105,9 +105,8 @@ impl FactorizationPlan {
                     .iter()
                     .flat_map(|batch| batch.cycles.iter())
                     .map(|cycle| {
-                        cycle.near_indices.len()
-                            + minimum_rank.min(cycle.target_indices.len())
-                            + padding
+                        let base = cycle.near_indices.len() + minimum_rank.min(cycle.target_indices.len());
+                        oversampling.budget(base, true)
                     })
                     .max()
                     // Keep the public per-level budget positive even for an
@@ -181,13 +180,45 @@ impl FactorizationPlan {
     }
 }
 
+/// Index a level once. Keep every position for an ID, including carried boxes.
+fn box_positions(level: &HierarchyLevel) -> HashMap<usize, Vec<usize>> {
+    let mut positions = HashMap::with_capacity(level.boxes.len());
+    for (i, b) in level.boxes.iter().enumerate() {
+        positions.entry(b.id).or_insert_with(Vec::new).push(i);
+    }
+    positions
+}
+
+fn near_field(
+    level: &HierarchyLevel,
+    positions: &HashMap<usize, Vec<usize>>,
+    target: &HierarchyBox,
+    active_counts: Option<&[usize]>,
+) -> (Vec<usize>, usize) {
+    let mut ids = target.near_box_ids.clone();
+    ids.push(target.id);
+    ids.sort_unstable();
+    ids.dedup();
+    let mut near = Vec::new();
+    let mut active = 0;
+    for local in ids.iter().filter_map(|id| positions.get(id)).flatten() {
+        near.extend_from_slice(&level.boxes[*local].indices);
+        if let Some(counts) = active_counts {
+            active += counts[*local];
+        }
+    }
+    near.sort_unstable();
+    near.dedup();
+    (near, active)
+}
+
 /// Build fixed-rank plans and greedily color boxes whose near fields overlap.
 /// Cycles in one batch are independent and may be computed concurrently.
 pub fn build_fixed_rank_plan(
     dimension: usize,
     levels: &[HierarchyLevel],
     rank: usize,
-    oversampling: usize,
+    oversampling: impl Into<Oversampling>,
 ) -> FactorizationPlan {
     build_fixed_rank_plan_with_options(
         dimension,
@@ -203,7 +234,7 @@ pub fn build_fixed_rank_plan_with_options(
     dimension: usize,
     levels: &[HierarchyLevel],
     rank: usize,
-    oversampling: usize,
+    oversampling: impl Into<Oversampling>,
     sampling_mode: FixedRankSamplingMode,
     batching_strategy: BatchingStrategy,
 ) -> FactorizationPlan {
@@ -222,7 +253,7 @@ pub fn build_fixed_rank_plan_with_budget_options(
     dimension: usize,
     levels: &[HierarchyLevel],
     rank: usize,
-    oversampling: usize,
+    oversampling: impl Into<Oversampling>,
     minimum_rows: usize,
     sampling_mode: FixedRankSamplingMode,
     batching_strategy: BatchingStrategy,
@@ -230,7 +261,7 @@ pub fn build_fixed_rank_plan_with_budget_options(
     // Historical fixed-rank RSRS rounds the effective additive oversampling to
     // a multiple of five. Keeping that rule makes cache-size predictions and
     // loaded prefixes agree with the original implementation.
-    let effective_oversampling = round_up_to_multiple_of_five(oversampling);
+    let oversampling = oversampling.into();
     let mut required_sample_rows = 0;
     let mut planned_levels = Vec::with_capacity(levels.len());
     let mut previous_post_counts: Vec<(Option<usize>, usize)> = Vec::new();
@@ -252,38 +283,15 @@ pub fn build_fixed_rank_plan_with_budget_options(
             }
             counts
         };
+        let positions = box_positions(level);
         let mut weighted_cycles = Vec::new();
         for (target_position, target_box) in level.boxes.iter().enumerate() {
             let target_active = active_counts[target_position];
             if !target_box.launch || target_active <= rank {
                 continue;
             }
-            let near_ids = target_box
-                .near_box_ids
-                .iter()
-                .copied()
-                .collect::<HashSet<_>>();
-            let mut near = level
-                .boxes
-                .iter()
-                .filter(|candidate| {
-                    candidate.id == target_box.id || near_ids.contains(&candidate.id)
-                })
-                .flat_map(|candidate| candidate.indices.iter().copied())
-                .collect::<Vec<_>>();
-            near.extend_from_slice(&target_box.indices);
-            near.sort_unstable();
-            near.dedup();
-            let near_active = level
-                .boxes
-                .iter()
-                .enumerate()
-                .filter(|(_, candidate)| {
-                    candidate.id == target_box.id || near_ids.contains(&candidate.id)
-                })
-                .map(|(position, _)| active_counts[position])
-                .sum::<usize>();
-            let box_sample_rows = near_active + rank.min(target_active) + effective_oversampling;
+            let (near, near_active) = near_field(level, &positions, target_box, Some(&active_counts));
+            let box_sample_rows = oversampling.budget(near_active + rank.min(target_active), true);
             required_sample_rows = required_sample_rows.max(box_sample_rows);
             weighted_cycles.push((
                 target_active + near_active,
@@ -348,7 +356,7 @@ pub fn build_fixed_rank_plan_with_budget_options(
         .map(|(_, count)| *count)
         .sum::<usize>();
     required_sample_rows =
-        required_sample_rows.max(final_active.saturating_add(effective_oversampling));
+        required_sample_rows.max(oversampling.budget(final_active, true));
     if minimum_rows > required_sample_rows {
         required_sample_rows = minimum_rows;
         for level in &mut planned_levels {
@@ -387,27 +395,13 @@ pub fn build_tolerance_plan_with_options(
     );
     let mut planned_levels = Vec::with_capacity(levels.len());
     for level in levels {
+        let positions = box_positions(level);
         let mut weighted_cycles = level
             .boxes
             .iter()
             .filter(|box_data| box_data.launch && box_data.indices.len() >= 2)
             .map(|target_box| {
-                let near_ids = target_box
-                    .near_box_ids
-                    .iter()
-                    .copied()
-                    .collect::<HashSet<_>>();
-                let mut near = level
-                    .boxes
-                    .iter()
-                    .filter(|candidate| {
-                        candidate.id == target_box.id || near_ids.contains(&candidate.id)
-                    })
-                    .flat_map(|candidate| candidate.indices.iter().copied())
-                    .collect::<Vec<_>>();
-                near.extend_from_slice(&target_box.indices);
-                near.sort_unstable();
-                near.dedup();
+                let (near, _) = near_field(level, &positions, target_box, None);
                 (
                     target_box.indices.len() + near.len(),
                     target_box.id,
@@ -534,9 +528,6 @@ pub fn effective_sample_oversampling(value: usize) -> usize {
     value.saturating_add(4) / 5 * 5
 }
 
-fn round_up_to_multiple_of_five(value: usize) -> usize {
-    effective_sample_oversampling(value)
-}
 
 /// Deterministic greedy coloring of the near-field conflict graph.
 ///
@@ -546,18 +537,26 @@ fn round_up_to_multiple_of_five(value: usize) -> usize {
 /// deterministic order afterwards.
 fn color_independent_cycles(cycles: Vec<SampledCyclePlan>) -> Vec<Vec<SampledCyclePlan>> {
     let mut batches: Vec<Vec<SampledCyclePlan>> = Vec::new();
+    // Disjointness against each member is equivalent to disjointness against
+    // their union. Retain that union instead of rebuilding a point HashSet
+    // for every candidate/member pair. First-fit order is unchanged.
+    let mut batch_supports: Vec<HashSet<usize>> = Vec::new();
     'cycle: for cycle in cycles {
-        for batch in &mut batches {
-            if batch.iter().all(|other| independent(&cycle, other)) {
+        let support = cycle.near_indices.iter().copied().collect::<HashSet<_>>();
+        for (batch, occupied) in batches.iter_mut().zip(batch_supports.iter_mut()) {
+            if support.is_disjoint(occupied) {
+                occupied.extend(support);
                 batch.push(cycle);
                 continue 'cycle;
             }
         }
+        batch_supports.push(support);
         batches.push(vec![cycle]);
     }
     batches
 }
 
+#[cfg(test)]
 fn independent(left: &SampledCyclePlan, right: &SampledCyclePlan) -> bool {
     let left_near = left.near_indices.iter().copied().collect::<HashSet<_>>();
     !right
@@ -569,6 +568,89 @@ fn independent(left: &SampledCyclePlan, right: &SampledCyclePlan) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pairwise_reference(cycles: Vec<SampledCyclePlan>) -> Vec<Vec<SampledCyclePlan>> {
+        let mut batches: Vec<Vec<SampledCyclePlan>> = Vec::new();
+        'cycle: for cycle in cycles {
+            for batch in &mut batches {
+                if batch.iter().all(|other| independent(&cycle, other)) {
+                    batch.push(cycle);
+                    continue 'cycle;
+                }
+            }
+            batches.push(vec![cycle]);
+        }
+        batches
+    }
+
+    fn coloring_fixture(count: usize, width: usize) -> Vec<SampledCyclePlan> {
+        (0..count).map(|id| SampledCyclePlan {
+            box_id: id,
+            parent_id: Some(id / 8),
+            target_indices: vec![id],
+            near_indices: if id % 37 == 0 { vec![] } else {
+                (0..width).map(|j| (id * 13 + j + id / 17) % (count * 4 + 1)).collect()
+            },
+            rank: 0,
+            sample_rows: None,
+        }).collect()
+    }
+
+    #[test]
+    fn accumulated_support_preserves_exact_first_fit_batches() {
+        for count in [0, 1, 17, 113, 257] {
+            for width in [0, 1, 7, 45, 130] {
+                let cycles = coloring_fixture(count, width);
+                let expected = pairwise_reference(cycles.clone());
+                let actual = color_independent_cycles(cycles);
+                let ids = |batches: &[Vec<SampledCyclePlan>]| batches.iter()
+                    .map(|batch| batch.iter().map(|cycle| cycle.box_id).collect::<Vec<_>>())
+                    .collect::<Vec<_>>();
+                assert_eq!(ids(&actual), ids(&expected));
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "explicit planner microbenchmark"]
+    fn accumulated_support_coloring_timing() {
+        let cycles = coloring_fixture(2400, 240);
+        let start = std::time::Instant::now();
+        let expected = pairwise_reference(cycles.clone());
+        let old = start.elapsed().as_secs_f64();
+        let start = std::time::Instant::now();
+        let actual = color_independent_cycles(cycles);
+        let new = start.elapsed().as_secs_f64();
+        let ids = |batches: &[Vec<SampledCyclePlan>]| batches.iter()
+            .map(|batch| batch.iter().map(|cycle| cycle.box_id).collect::<Vec<_>>())
+            .collect::<Vec<_>>();
+        assert_eq!(ids(&actual), ids(&expected));
+        println!("pairwise_seconds={old:.6} accumulated_seconds={new:.6} speedup={:.2}", old/new);
+    }
+
+    #[test]
+    fn indexed_near_field_preserves_sparse_ids_and_active_counts() {
+        let entry = |id, indices, near_box_ids| HierarchyBox {
+            id,
+            indices,
+            near_box_ids,
+            parent_id: None,
+            launch: true,
+        };
+        let level = HierarchyLevel {
+            level: 2,
+            boxes: vec![
+                entry(25, vec![0, 1], vec![90, 90, 999]),
+                entry(4, vec![2], vec![]),
+                entry(90, vec![8, 7], vec![]),
+                entry(90, vec![9], vec![]),
+            ],
+        };
+        let positions = box_positions(&level);
+        let (near, count) = near_field(&level, &positions, &level.boxes[0], Some(&[1, 1, 2, 1]));
+        assert_eq!(near, vec![0, 1, 7, 8, 9]);
+        assert_eq!(count, 4);
+    }
 
     #[test]
     fn sample_budget_and_conflict_coloring_are_deterministic() {

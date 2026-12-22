@@ -1,11 +1,15 @@
 use crate::{
     diagonal_block::SquareBlock,
     elementary_factor::{
-        commit_left_update, commit_right_update, ElementaryFactorSnapshot, FactorMode,
+        commit_left_update, commit_right_update, transpose_panel_into, ElementaryFactorSnapshot, FactorMode,
         IndexedLeftUpdate, IndexedRightUpdate,
     },
 };
-use rlst::{base_types::RlstResult, dense::array::DynArray, dot_blas, EvaluateArray, Gemm, Lapack};
+use rlst::{
+    base_types::{RlstResult, TransMode},
+    dense::array::DynArray,
+    Gemm, Lapack, MultInto,
+};
 use std::collections::HashSet;
 
 /// An indexed elementary factor whose update is retained as `P^-1 R`.
@@ -25,9 +29,15 @@ impl<Item: Lapack + Gemm> ComposedElementaryFactor<Item> {
     /// This is numerically equivalent and makes checkpoints independent of
     /// the allocator and LAPACK factor storage.
     pub(crate) fn snapshot(&self) -> Result<ElementaryFactorSnapshot<Item>, String> {
-        let update = self
-            .materialize_update()
-            .map_err(|error| error.to_string())?;
+        let solved;
+        let update = if self.pivot.is_some() {
+            solved = self
+                .materialize_update()
+                .map_err(|error| error.to_string())?;
+            &solved
+        } else {
+            &self.rectangular
+        };
         Ok(ElementaryFactorSnapshot {
             version: 1,
             dimension: self.dimension,
@@ -52,11 +62,8 @@ impl<Item: Lapack + Gemm> ComposedElementaryFactor<Item> {
         if snapshot.update.len() != snapshot.rows.saturating_mul(snapshot.columns) {
             return Err("composed factor snapshot payload has invalid length".into());
         }
-        let mut update = DynArray::<Item, 2>::from_shape([snapshot.rows, snapshot.columns]);
-        update
-            .data_mut()
-            .expect("owned factor updates are contiguous")
-            .copy_from_slice(&snapshot.update);
+        let update =
+            DynArray::from_shape_and_vec([snapshot.rows, snapshot.columns], snapshot.update);
         Self::from_materialized_update(
             snapshot.dimension,
             snapshot.source_indices,
@@ -138,27 +145,45 @@ impl<Item: Lapack + Gemm> ComposedElementaryFactor<Item> {
         })
     }
 
-    fn rectangular_left(&self, input: &DynArray<Item, 2>, mode: FactorMode) -> DynArray<Item, 2> {
-        let inner = match mode {
-            FactorMode::NoTrans | FactorMode::Conjugate => self.rectangular.shape()[1],
-            FactorMode::Transpose | FactorMode::Adjoint => self.rectangular.shape()[0],
+    fn rectangular_left(
+        &self,
+        input: &mut DynArray<Item, 2>,
+        mode: FactorMode,
+    ) -> DynArray<Item, 2> {
+        let [rows, columns] = self.rectangular.shape();
+        let (output_rows, inner, trans) = match mode {
+            FactorMode::NoTrans => (rows, columns, TransMode::NoTrans),
+            FactorMode::Transpose => (columns, rows, TransMode::Trans),
+            FactorMode::Adjoint => (columns, rows, TransMode::ConjTrans),
+            FactorMode::Conjugate => (rows, columns, TransMode::NoTrans),
         };
-        assert_eq!(input.shape()[0], inner);
-        match mode {
-            FactorMode::NoTrans => dot_blas!(self.rectangular.r(), input.r()),
-            FactorMode::Transpose => {
-                let operator = self.rectangular.r().transpose().eval();
-                dot_blas!(operator.r(), input.r())
-            }
-            FactorMode::Adjoint => {
-                let operator = self.rectangular.r().conj().transpose().eval();
-                dot_blas!(operator.r(), input.r())
-            }
-            FactorMode::Conjugate => {
-                let operator = self.rectangular.r().conj().eval();
-                dot_blas!(operator.r(), input.r())
+        let [input_rows, rhs] = input.shape();
+        assert_eq!(input_rows, inner);
+        let output = DynArray::<Item, 2>::from_shape([output_rows, rhs]);
+        if output_rows == 0 || inner == 0 || rhs == 0 {
+            return output;
+        }
+        // input is a private gathered panel consumed by this update.
+        // conj(A) X = conj(A conj(X)), so no conjugated factor is needed.
+        if mode == FactorMode::Conjugate {
+            for value in input.data_mut().unwrap() {
+                *value = value.conj();
             }
         }
+        let mut output = output.mult_into(
+            trans,
+            TransMode::NoTrans,
+            Item::one(),
+            self.rectangular.r(),
+            input.r(),
+            Item::zero(),
+        );
+        if mode == FactorMode::Conjugate {
+            for value in output.data_mut().unwrap() {
+                *value = value.conj();
+            }
+        }
+        output
     }
 
     fn left_update(
@@ -223,8 +248,8 @@ impl<Item: Lapack + Gemm> ComposedElementaryFactor<Item> {
         assert_eq!(target.shape()[0], self.dimension);
         let (source, destination) = self.source_and_destination(mode);
         let mut local = DynArray::<Item, 2>::from_shape([source.len(), target.shape()[1]]);
-        for (local_row, &global_row) in source.iter().enumerate() {
-            for column in 0..target.shape()[1] {
+        for column in 0..target.shape()[1] {
+            for (local_row, &global_row) in source.iter().enumerate() {
                 local[[local_row, column]] = target[[global_row, column]];
             }
         }
@@ -282,8 +307,8 @@ impl<Item: Lapack + Gemm> ComposedElementaryFactor<Item> {
         // ambient DOFs free in all subsequent sample updates.
         let rows = target.shape()[0];
         let mut gathered = DynArray::<Item, 2>::from_shape([rows, source.len()]);
-        for row in 0..rows {
-            for (local, &global) in source.iter().enumerate() {
+        for (local, &global) in source.iter().enumerate() {
+            for row in 0..rows {
                 gathered[[row, local]] = target[[row, global]];
             }
         }
@@ -315,23 +340,61 @@ impl<Item: Lapack + Gemm> ComposedElementaryFactor<Item> {
         let (source, destination) = self.source_and_destination(left_mode);
         assert_eq!(gathered.shape()[1], source.len());
         let rows = gathered.shape()[0];
-        let mut local = DynArray::<Item, 2>::from_shape([source.len(), rows]);
-        for local_row in 0..source.len() {
-            for row in 0..rows {
-                local[[local_row, row]] = gathered[[row, local_row]];
+        // A materialized factor can act on the gathered, column-major panel
+        // from the right directly, including the inverse sign in GEMM.
+        if self.pivot.is_none() && mode != FactorMode::Conjugate {
+            let trans = match mode {
+                FactorMode::NoTrans => TransMode::NoTrans,
+                FactorMode::Transpose => TransMode::Trans,
+                FactorMode::Adjoint => TransMode::ConjTrans,
+                FactorMode::Conjugate => unreachable!(),
+            };
+            let mut values = DynArray::<Item, 2>::from_shape([rows, destination.len()]);
+            if rows > 0 && !source.is_empty() && !destination.is_empty() {
+                let alpha = if inverse { -Item::one() } else { Item::one() };
+                values = values.mult_into(
+                    TransMode::NoTrans,
+                    trans,
+                    alpha,
+                    gathered.r(),
+                    self.rectangular.r(),
+                    Item::zero(),
+                );
+            }
+            return Ok(IndexedRightUpdate {
+                indices: destination.to_vec(),
+                values,
+            });
+        }
+        // The coupling can be much wider than the pivot. GEMM can transpose
+        // the wide panel directly; only the pivot-sized RHS needs packing for GETRS.
+        if let Some(pivot) = &self.pivot {
+            if matches!(mode, FactorMode::Transpose | FactorMode::NoTrans) {
+                let mut values = DynArray::<Item, 2>::from_shape([rows, destination.len()]);
+                if rows != 0 && !source.is_empty() && !destination.is_empty() {
+                    let alpha = if inverse { -Item::one() } else { Item::one() };
+                    if mode == FactorMode::Transpose {
+                        let mut solved = DynArray::<Item, 2>::from_shape([destination.len(), rows])
+                            .mult_into(TransMode::NoTrans, TransMode::Trans, Item::one(),
+                                self.rectangular.r(), gathered.r(), Item::zero());
+                        pivot.apply_left_in_place(&mut solved, FactorMode::NoTrans, true)?;
+                        transpose_panel_into(&solved, &mut values, inverse);
+                    } else {
+                        let mut solved = DynArray::<Item, 2>::from_shape([source.len(), rows]);
+                        transpose_panel_into(gathered, &mut solved, false);
+                        pivot.apply_left_in_place(&mut solved, FactorMode::Transpose, true)?;
+                        values = values.mult_into(TransMode::Trans, TransMode::NoTrans, alpha,
+                            solved.r(), self.rectangular.r(), Item::zero());
+                    }
+                }
+                return Ok(IndexedRightUpdate { indices: destination.to_vec(), values });
             }
         }
+        let mut local = DynArray::<Item, 2>::from_shape([source.len(), rows]);
+        transpose_panel_into(gathered, &mut local, false);
         let delta = self.left_update(&mut local, left_mode)?;
         let mut values = DynArray::<Item, 2>::from_shape([rows, destination.len()]);
-        for row in 0..rows {
-            for local_column in 0..destination.len() {
-                values[[row, local_column]] = if inverse {
-                    -delta[[local_column, row]]
-                } else {
-                    delta[[local_column, row]]
-                };
-            }
-        }
+        transpose_panel_into(&delta, &mut values, inverse);
         Ok(IndexedRightUpdate {
             indices: destination.to_vec(),
             values,

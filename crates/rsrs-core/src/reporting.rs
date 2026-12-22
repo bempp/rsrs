@@ -15,6 +15,34 @@ pub struct CycleReport {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LevelReport {
+    /// Wall work excluding workspace I/O and physical RAM management.
+    /// Mathematical replay remains included, and is also reported separately.
+    #[serde(default)]
+    pub numerical_seconds: f64,
+    #[serde(default)]
+    pub elapsed_without_row_activation_seconds: f64,
+    #[serde(default)]
+    pub workspace_read_seconds: f64,
+    #[serde(default)]
+    pub workspace_write_seconds: f64,
+    #[serde(default)]
+    pub workspace_compaction_seconds: f64,
+    #[serde(default)]
+    pub checkpoint_seconds: f64,
+    #[serde(default)]
+    pub ram_compaction_seconds: f64,
+    #[serde(default)]
+    pub row_activation_seconds: f64,
+    #[serde(default)]
+    pub row_replay_seconds: f64,
+    #[serde(default)]
+    pub resident_memory_before_bytes: u64,
+    #[serde(default)]
+    pub sample_resident_bytes: u64,
+    #[serde(default)]
+    pub active_sample_rows: usize,
+    #[serde(default)]
+    pub available_sample_rows: usize,
     pub level: usize,
     pub boxes: usize,
     pub batches: usize,
@@ -67,6 +95,12 @@ pub struct BatchReport {
     pub active_dofs_after: usize,
     pub eliminated_dofs: usize,
     pub max_sample_rows: usize,
+    /// Wall time to filter active indices, size the tasks, and plan ID tiles and waves.
+    #[serde(default)]
+    pub id_batch_setup_seconds: f64,
+    /// Near/LU tile planning, already included in near_extraction_seconds.
+    #[serde(default)]
+    pub near_batch_setup_seconds: f64,
     /// Number of read-only snapshot tiles used by the ID phase.
     #[serde(default)]
     pub id_snapshot_tiles: usize,
@@ -129,6 +163,18 @@ pub struct BatchReport {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FactorizationReport {
+    #[serde(default)]
+    pub ram_workspace_policy: String,
+    #[serde(default)]
+    pub ram_compaction_seconds: f64,
+    #[serde(default)]
+    pub row_activation_seconds: f64,
+    #[serde(default)]
+    pub row_replay_seconds: f64,
+    /// Native wall time excluding disk I/O and RAM copy/activation overhead.
+    /// This is a wall timer, not a flop count or summed worker time.
+    #[serde(default)]
+    pub numerical_seconds_excluding_memory_management: f64,
     pub dimension: usize,
     pub available_sample_rows: usize,
     pub used_sample_rows: usize,

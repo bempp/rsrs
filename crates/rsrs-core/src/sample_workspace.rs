@@ -7,7 +7,19 @@
 
 use crate::sampled_id::{SampleBlock, SampleError, SampleProvider, ZMode};
 use rlst::{dense::array::DynArray, RlstScalar};
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
+use crate::configuration::RamWorkspacePolicy;
+use std::time::Instant;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct WorkspaceMemoryStatistics {
+    /// Physical RAM copying during column compaction, excluding replay.
+    pub compaction_seconds: f64,
+    /// Prefix activation bookkeeping, excluding mathematical replay.
+    pub activation_seconds: f64,
+    /// Replaying completed transformations onto newly activated raw rows.
+    pub replay_seconds: f64,
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct WorkspaceMemoryContext {
@@ -80,6 +92,24 @@ pub trait MutableSampleWorkspace<Item: RlstScalar> {
         Ok(blocks)
     }
 
+    /// Borrow the complete resident family and its column map for a read-only
+    /// update group. A disk-backed workspace serves bounded windows instead.
+    fn resident_family(
+        &self,
+        _family: SampleFamily,
+    ) -> Option<(&DynArray<Item, 2>, &HashMap<usize, usize>)> {
+        None
+    }
+
+    /// Expose a disjointly writable, column-major RAM family after all batch readers finish.
+    /// Stores which manage their own dirty blocks use their windowed write method.
+    fn resident_family_mut(
+        &mut self,
+        _family: SampleFamily,
+    ) -> Option<(&mut DynArray<Item, 2>, &HashMap<usize, usize>)> {
+        None
+    }
+
     fn read_family_columns(
         &mut self,
         family: SampleFamily,
@@ -131,6 +161,21 @@ pub trait MutableSampleWorkspace<Item: RlstScalar> {
         self.add_family_columns(family, rows, columns, values)
     }
 
+    /// Commit a wave of deltas in the original per-column addition order.
+    /// Storage implementations may group these by physical block.
+    fn add_family_windows(
+        &mut self,
+        family: SampleFamily,
+        start: usize,
+        rows: usize,
+        updates: &[(&[usize], &DynArray<Item, 2>)],
+    ) -> Result<(), SampleError> {
+        for &(columns, values) in updates {
+            self.add_family_window(family, start, rows, columns, values)?;
+        }
+        Ok(())
+    }
+
     /// Publish a self-contained compact checkpoint and release resident
     /// blocks. In-memory workspaces intentionally keep their original layout.
     fn finish_level(
@@ -167,6 +212,10 @@ pub trait MutableSampleWorkspace<Item: RlstScalar> {
         WorkspaceIoStatistics::default()
     }
 
+    fn memory_statistics(&self) -> WorkspaceMemoryStatistics {
+        WorkspaceMemoryStatistics::default()
+    }
+
     fn release_resident(&mut self) -> Result<(), SampleError> {
         Ok(())
     }
@@ -176,6 +225,16 @@ pub trait MutableSampleWorkspace<Item: RlstScalar> {
         _context: WorkspaceMemoryContext,
     ) -> Result<Option<WorkspaceMemoryState>, SampleError> {
         Ok(None)
+    }
+
+    /// Read-only batch view. Resident workspaces may share a wider backing
+    /// allocation while limiting the accessible sample prefix.
+    fn batch_snapshot(
+        &mut self,
+        rows: usize,
+        columns: &[usize],
+    ) -> Result<SampleSnapshot<Item>, SampleError> {
+        self.snapshot(rows, columns)
     }
 
     fn snapshot(
@@ -213,18 +272,31 @@ pub trait MutableSampleWorkspace<Item: RlstScalar> {
 }
 
 pub struct InMemorySampleWorkspace<Item: RlstScalar> {
-    block: SampleBlock<Item>,
+    policy: RamWorkspacePolicy,
+    active_rows: usize,
+    row_offset: usize,
+    memory_statistics: WorkspaceMemoryStatistics,
+    peak_resident_bytes: u64,
+    block: Arc<SampleBlock<Item>>,
     operator_dimension: usize,
     /// Global operator columns retained by the compact resident matrices.
     /// RSRS continues to address columns globally; this map translates them
     /// to the compact local arrays after each level.
     active_columns: Vec<usize>,
-    global_to_local: HashMap<usize, usize>,
+    global_to_local: Arc<HashMap<usize, usize>>,
 }
 
 impl<Item: RlstScalar> InMemorySampleWorkspace<Item> {
     pub fn new(block: SampleBlock<Item>) -> Result<Self, SampleError> {
+        Self::with_policy(block, RamWorkspacePolicy::Compact)
+    }
+
+    pub fn with_policy(block: SampleBlock<Item>, policy: RamWorkspacePolicy) -> Result<Self, SampleError> {
         block.validate()?;
+        let active_rows = if policy == RamWorkspacePolicy::Legacy { 0 } else { block.rows() };
+        let bytes = |matrix: &DynArray<Item, 2>| (matrix.shape()[0] * matrix.shape()[1] * std::mem::size_of::<Item>()) as u64;
+        let peak_resident_bytes = bytes(&block.y_test) + bytes(&block.y_sketch)
+            + block.z_test.as_ref().map_or(0, bytes) + block.z_sketch.as_ref().map_or(0, bytes);
         let operator_dimension = block.dimension();
         let active_columns = (0..operator_dimension).collect::<Vec<_>>();
         let global_to_local = active_columns
@@ -233,10 +305,13 @@ impl<Item: RlstScalar> InMemorySampleWorkspace<Item> {
             .map(|(local, &global)| (global, local))
             .collect();
         Ok(Self {
-            block,
+            policy, active_rows, row_offset: 0,
+            memory_statistics: WorkspaceMemoryStatistics::default(),
+            peak_resident_bytes,
+            block: Arc::new(block),
             operator_dimension,
             active_columns,
-            global_to_local,
+            global_to_local: Arc::new(global_to_local),
         })
     }
 
@@ -257,19 +332,6 @@ impl<Item: RlstScalar> InMemorySampleWorkspace<Item> {
         }
     }
 
-    fn family_mut(&mut self, family: SampleFamily) -> Result<&mut DynArray<Item, 2>, SampleError> {
-        match family {
-            SampleFamily::YTest => Ok(&mut self.block.y_test),
-            SampleFamily::YSketch => Ok(&mut self.block.y_sketch),
-            SampleFamily::ZTest => self.block.z_test.as_mut().ok_or_else(|| {
-                SampleError::InvalidShape("Z test requested from a Y-only workspace".into())
-            }),
-            SampleFamily::ZSketch => self.block.z_sketch.as_mut().ok_or_else(|| {
-                SampleError::InvalidShape("Z sketch requested from a Y-only workspace".into())
-            }),
-        }
-    }
-
     fn local_column(&self, global: usize) -> Result<usize, SampleError> {
         self.global_to_local.get(&global).copied().ok_or_else(|| {
             SampleError::InvalidShape(format!(
@@ -280,19 +342,51 @@ impl<Item: RlstScalar> InMemorySampleWorkspace<Item> {
 
     fn compact_array(source: &DynArray<Item, 2>, active_local: &[usize]) -> DynArray<Item, 2> {
         let rows = source.shape()[0];
-        let mut compact = DynArray::<Item, 2>::from_shape([rows, active_local.len()]);
-        for row in 0..rows {
-            for (local, &old_local) in active_local.iter().enumerate() {
-                compact[[row, local]] = source[[row, old_local]];
-            }
+        let source = source.data().expect("owned workspace is contiguous");
+        let mut data = Vec::with_capacity(rows * active_local.len());
+        for &column in active_local {
+            data.extend_from_slice(&source[column * rows..(column + 1) * rows]);
         }
-        compact
+        DynArray::from_shape_and_vec([rows, active_local.len()], data)
     }
 }
 
 impl<Item: RlstScalar> MutableSampleWorkspace<Item> for InMemorySampleWorkspace<Item> {
     fn rows(&self) -> usize {
-        self.block.rows()
+        self.active_rows
+    }
+
+    fn available_rows(&self) -> usize { self.block.rows() }
+
+    fn activate_prefix<F>(&mut self, requested: usize, replay: F) -> Result<(), SampleError>
+    where F: FnOnce(&mut Self) -> Result<(), SampleError> {
+        if requested > self.available_rows() {
+            return Err(SampleError::InsufficientRows { requested, available: self.available_rows() });
+        }
+        if self.policy != RamWorkspacePolicy::Legacy || requested <= self.active_rows {
+            return Ok(());
+        }
+        let started = Instant::now();
+        let previous = self.active_rows;
+        if previous == 0 {
+            self.active_rows = requested;
+            self.memory_statistics.activation_seconds += started.elapsed().as_secs_f64();
+            return Ok(());
+        }
+        // Expose the raw suffix as a row window in the original allocation.
+        // Prefix and suffix never alias; already-transformed rows stay untouched.
+        self.row_offset = previous;
+        self.active_rows = requested - previous;
+        let replay_started = Instant::now();
+        let result = replay(self);
+        let replay_seconds = replay_started.elapsed().as_secs_f64();
+        self.row_offset = 0;
+        self.active_rows = if result.is_ok() { requested } else { previous };
+        self.memory_statistics.replay_seconds += replay_seconds;
+        self.memory_statistics.activation_seconds += (started.elapsed().as_secs_f64() - replay_seconds).max(0.0);
+        // As with failed numerical factorisation, a failed replay invalidates
+        // the mutable suffix; callers must restart from the immutable cache.
+        result
     }
     fn dimension(&self) -> usize {
         self.operator_dimension
@@ -303,6 +397,52 @@ impl<Item: RlstScalar> MutableSampleWorkspace<Item> for InMemorySampleWorkspace<
 
     fn supports_row_windows(&self) -> bool {
         true
+    }
+
+    fn resident_family(
+        &self,
+        family: SampleFamily,
+    ) -> Option<(&DynArray<Item, 2>, &HashMap<usize, usize>)> {
+        if self.row_offset != 0 { return None; }
+        Some((self.family(family).ok()?, &self.global_to_local))
+    }
+
+    fn resident_family_mut(
+        &mut self,
+        family: SampleFamily,
+    ) -> Option<(&mut DynArray<Item, 2>, &HashMap<usize, usize>)> {
+        if self.row_offset != 0 { return None; }
+        let block = Arc::make_mut(&mut self.block);
+        let array = match family {
+            SampleFamily::YTest => &mut block.y_test,
+            SampleFamily::YSketch => &mut block.y_sketch,
+            SampleFamily::ZTest => block.z_test.as_mut()?,
+            SampleFamily::ZSketch => block.z_sketch.as_mut()?,
+        };
+        Some((array, &self.global_to_local))
+    }
+
+    fn batch_snapshot(
+        &mut self,
+        rows: usize,
+        columns: &[usize],
+    ) -> Result<SampleSnapshot<Item>, SampleError> {
+        if self.row_offset != 0 { return self.snapshot(rows, columns); }
+        if rows > self.rows() {
+            return Err(SampleError::InsufficientRows {
+                requested: rows,
+                available: self.rows(),
+            });
+        }
+        for &column in columns {
+            self.local_column(column)?;
+        }
+        Ok(SampleSnapshot {
+            dimension: self.dimension(),
+            rows,
+            global_to_local: Arc::clone(&self.global_to_local),
+            block: Arc::clone(&self.block),
+        })
     }
 
     fn read_family_columns(
@@ -321,19 +461,26 @@ impl<Item: RlstScalar> MutableSampleWorkspace<Item> for InMemorySampleWorkspace<
         rows: usize,
         global_columns: &[usize],
     ) -> Result<DynArray<Item, 2>, SampleError> {
+        if start > self.rows() || rows > self.rows() - start {
+            return Err(SampleError::InvalidShape("read exceeds active RAM row window".into()));
+        }
         let source = self.family(family)?;
         if start > source.shape()[0] || rows > source.shape()[0] - start {
             return Err(SampleError::InvalidShape(
                 "sample workspace read is outside the resident matrix".into(),
             ));
         }
-        let mut result = DynArray::<Item, 2>::from_shape([rows, global_columns.len()]);
-        for row in 0..rows {
-            for (local, &global) in global_columns.iter().enumerate() {
-                result[[row, local]] = source[[start + row, self.local_column(global)?]];
-            }
+        let leading_dimension = source.stride()[1];
+        let source = source.data().expect("owned workspace is contiguous");
+        let mut data = Vec::with_capacity(rows * global_columns.len());
+        for &global in global_columns {
+            let offset = self.local_column(global)? * leading_dimension + self.row_offset + start;
+            data.extend_from_slice(&source[offset..offset + rows]);
         }
-        Ok(result)
+        Ok(DynArray::from_shape_and_vec(
+            [rows, global_columns.len()],
+            data,
+        ))
     }
 
     fn add_family_columns(
@@ -365,15 +512,25 @@ impl<Item: RlstScalar> MutableSampleWorkspace<Item> for InMemorySampleWorkspace<
             .iter()
             .map(|&global| self.local_column(global))
             .collect::<Result<Vec<_>, _>>()?;
-        let target = self.family_mut(family)?;
+        if start > self.rows() || rows > self.rows() - start {
+            return Err(SampleError::InvalidShape("update exceeds active RAM row window".into()));
+        }
+        let row_offset = self.row_offset;
+        let block = Arc::make_mut(&mut self.block);
+        let target = match family {
+            SampleFamily::YTest => &mut block.y_test,
+            SampleFamily::YSketch => &mut block.y_sketch,
+            SampleFamily::ZTest => block.z_test.as_mut().ok_or_else(|| SampleError::InvalidShape("Z test missing".into()))?,
+            SampleFamily::ZSketch => block.z_sketch.as_mut().ok_or_else(|| SampleError::InvalidShape("Z sketch missing".into()))?,
+        };
         if start > target.shape()[0] || rows > target.shape()[0] - start {
             return Err(SampleError::InvalidShape(
                 "sample workspace scatter is outside the resident matrix".into(),
             ));
         }
-        for row in 0..rows {
-            for (local, &target_local) in local_columns.iter().enumerate() {
-                target[[start + row, target_local]] += values[[row, local]];
+        for (local, &target_local) in local_columns.iter().enumerate() {
+            for row in 0..rows {
+                target[[row_offset + start + row, target_local]] += values[[row, local]];
             }
         }
         Ok(())
@@ -384,6 +541,8 @@ impl<Item: RlstScalar> MutableSampleWorkspace<Item> for InMemorySampleWorkspace<
         _level: usize,
         active_global_columns: &[usize],
     ) -> Result<(), SampleError> {
+        if self.policy != RamWorkspacePolicy::Compact { return Ok(()); }
+        let started = Instant::now();
         let active_set = active_global_columns
             .iter()
             .copied()
@@ -399,13 +558,17 @@ impl<Item: RlstScalar> MutableSampleWorkspace<Item> for InMemorySampleWorkspace<
                 "in-memory compaction requested an unknown or duplicate active column".into(),
             ));
         }
-        self.block.y_test = Self::compact_array(&self.block.y_test, &active_local);
-        self.block.y_sketch = Self::compact_array(&self.block.y_sketch, &active_local);
-        if let Some(array) = self.block.z_test.take() {
-            self.block.z_test = Some(Self::compact_array(&array, &active_local));
+        if active_local.len() == self.active_columns.len() {
+            return Ok(());
         }
-        if let Some(array) = self.block.z_sketch.take() {
-            self.block.z_sketch = Some(Self::compact_array(&array, &active_local));
+        let block = Arc::make_mut(&mut self.block);
+        block.y_test = Self::compact_array(&block.y_test, &active_local);
+        block.y_sketch = Self::compact_array(&block.y_sketch, &active_local);
+        if let Some(array) = block.z_test.take() {
+            block.z_test = Some(Self::compact_array(&array, &active_local));
+        }
+        if let Some(array) = block.z_sketch.take() {
+            block.z_sketch = Some(Self::compact_array(&array, &active_local));
         }
         self.active_columns = self
             .active_columns
@@ -413,14 +576,20 @@ impl<Item: RlstScalar> MutableSampleWorkspace<Item> for InMemorySampleWorkspace<
             .copied()
             .filter(|global| active_set.contains(global))
             .collect();
-        self.global_to_local = self
-            .active_columns
-            .iter()
-            .enumerate()
-            .map(|(local, &global)| (global, local))
-            .collect();
+        self.global_to_local = Arc::new(
+            self.active_columns
+                .iter()
+                .enumerate()
+                .map(|(local, &global)| (global, local))
+                .collect(),
+        );
+        self.memory_statistics.compaction_seconds += started.elapsed().as_secs_f64();
         Ok(())
     }
+
+    fn memory_statistics(&self) -> WorkspaceMemoryStatistics { self.memory_statistics }
+
+    fn peak_resident_bytes(&self) -> u64 { self.peak_resident_bytes }
 
     fn resident_bytes(&self) -> u64 {
         let bytes = |matrix: &DynArray<Item, 2>| {
@@ -437,8 +606,9 @@ impl<Item: RlstScalar> MutableSampleWorkspace<Item> for InMemorySampleWorkspace<
 /// snapshot's local columns when the ID/near routines request data.
 pub struct SampleSnapshot<Item: RlstScalar> {
     dimension: usize,
-    global_to_local: HashMap<usize, usize>,
-    block: SampleBlock<Item>,
+    rows: usize,
+    global_to_local: Arc<HashMap<usize, usize>>,
+    block: Arc<SampleBlock<Item>>,
 }
 
 impl<Item: RlstScalar> SampleSnapshot<Item> {
@@ -463,8 +633,9 @@ impl<Item: RlstScalar> SampleSnapshot<Item> {
         }
         Ok(Self {
             dimension,
-            global_to_local,
-            block,
+            rows: block.rows(),
+            global_to_local: Arc::new(global_to_local),
+            block: Arc::new(block),
         })
     }
 }
@@ -472,13 +643,16 @@ impl<Item: RlstScalar> SampleSnapshot<Item> {
 impl<Item: RlstScalar> SampleProvider<Item> for SampleSnapshot<Item> {
     type Error = SampleError;
     fn available_rows(&self) -> usize {
-        self.block.rows()
+        self.rows
     }
     fn dimension(&self) -> usize {
         self.dimension
     }
     fn z_mode(&self) -> ZMode {
         ZMode::Transpose
+    }
+    fn compact_resident_block(&self) -> Option<(&SampleBlock<Item>, &HashMap<usize, usize>)> {
+        Some((&self.block, &self.global_to_local))
     }
     fn read_block(&self, _first: usize, _rows: usize) -> Result<SampleBlock<Item>, Self::Error> {
         Err(SampleError::Provider(
@@ -491,10 +665,10 @@ impl<Item: RlstScalar> SampleProvider<Item> for SampleSnapshot<Item> {
         rows: usize,
         global_columns: &[usize],
     ) -> Result<SampleBlock<Item>, Self::Error> {
-        if first.saturating_add(rows) > self.block.rows() {
+        if first.saturating_add(rows) > self.rows {
             return Err(SampleError::InsufficientRows {
                 requested: first.saturating_add(rows),
-                available: self.block.rows(),
+                available: self.rows,
             });
         }
         let locals = global_columns
@@ -508,13 +682,14 @@ impl<Item: RlstScalar> SampleProvider<Item> for SampleSnapshot<Item> {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let copy = |source: &DynArray<Item, 2>| {
-            let mut result = DynArray::<Item, 2>::from_shape([rows, locals.len()]);
-            for row in 0..rows {
-                for (column, &local) in locals.iter().enumerate() {
-                    result[[row, column]] = source[[first + row, local]];
-                }
+            let stride = source.stride()[1];
+            let input = source.data().expect("snapshot is contiguous");
+            let mut data = Vec::with_capacity(rows * locals.len());
+            for &local in &locals {
+                let start = local * stride + first;
+                data.extend_from_slice(&input[start..start + rows]);
             }
-            result
+            DynArray::from_shape_and_vec([rows, locals.len()], data)
         };
         Ok(SampleBlock {
             y_test: copy(&self.block.y_test),
@@ -522,5 +697,108 @@ impl<Item: RlstScalar> SampleProvider<Item> for SampleSnapshot<Item> {
             z_test: self.block.z_test.as_ref().map(copy),
             z_sketch: self.block.z_sketch.as_ref().map(copy),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_prefix_growth_preserves_complex_prefix_and_original_column_stride() {
+        use rlst::c64;
+        let matrix = || DynArray::from_shape_and_vec([6, 4],
+            (0..24).map(|i| c64::new(i as f64, -(i as f64))).collect());
+        let raw = SampleBlock { y_test: matrix(), y_sketch: matrix(),
+                               z_test: Some(matrix()), z_sketch: Some(matrix()) };
+        let mut ram = InMemorySampleWorkspace::with_policy(raw.clone(), RamWorkspacePolicy::Legacy).unwrap();
+        let bytes = ram.resident_bytes();
+        assert_eq!(ram.rows(), 0);
+        assert_eq!(ram.available_rows(), 6);
+        ram.activate_prefix(2, |_| panic!("initial prefix has no previous factors")).unwrap();
+        let delta = DynArray::from_shape_and_vec([2, 1], vec![c64::new(7., 3.); 2]);
+        for family in [SampleFamily::YTest, SampleFamily::YSketch, SampleFamily::ZTest, SampleFamily::ZSketch] {
+            ram.add_family_columns(family, 2, &[1], &delta).unwrap();
+        }
+        ram.finish_level(4, &[0, 3]).unwrap();
+        assert_eq!(ram.resident_bytes(), bytes);
+        ram.activate_prefix(4, |suffix| {
+            assert_eq!(suffix.rows(), 2);
+            assert!(suffix.resident_family(SampleFamily::YTest).is_none());
+            let before = suffix.read_family_columns(SampleFamily::YTest, 2, &[1])?;
+            assert_eq!(before[[0, 0]], raw.y_test[[2, 1]]);
+            let snapshot = suffix.batch_snapshot(2, &[1, 3])?;
+            assert_eq!(snapshot.read_columns(0, 2, &[1])?.y_test[[1, 0]], raw.y_test[[3, 1]]);
+            for family in [SampleFamily::YTest, SampleFamily::YSketch, SampleFamily::ZTest, SampleFamily::ZSketch] {
+                suffix.add_family_columns(family, 2, &[1], &delta)?;
+            }
+            suffix.finish_level(4, &[0, 3])?;
+            Ok(())
+        }).unwrap();
+        assert_eq!(ram.rows(), 4);
+        assert_eq!(ram.block().y_test.stride(), [1, 6]);
+        for family in [SampleFamily::YTest, SampleFamily::YSketch, SampleFamily::ZTest, SampleFamily::ZSketch] {
+            let values = ram.read_family_columns(family, 4, &[1]).unwrap();
+            for row in 0..4 { assert_eq!(values[[row, 0]], raw.y_test[[row, 1]] + c64::new(7., 3.)); }
+        }
+        assert_eq!(ram.block().y_test[[4, 1]], raw.y_test[[4, 1]]);
+        assert_eq!(ram.block().y_test[[5, 1]], raw.y_test[[5, 1]]);
+        assert!(ram.read_family_columns(SampleFamily::YTest, 5, &[1]).is_err());
+        ram.activate_prefix(3, |_| panic!("prefix must not shrink or replay")).unwrap();
+        assert_eq!(ram.rows(), 4);
+        assert_eq!(ram.memory_statistics().compaction_seconds, 0.0);
+        assert!(ram.activate_prefix(7, |_| Ok(())).is_err());
+    }
+
+    #[test]
+    fn real_full_width_policy_preserves_allocations_while_compact_discards_columns() {
+        let matrix = || DynArray::from_shape_and_vec([3, 4], (0..12).map(|i| i as f64).collect());
+        let block = SampleBlock { y_test: matrix(), y_sketch: matrix(), z_test: None, z_sketch: None };
+        let mut compact = InMemorySampleWorkspace::new(block.clone()).unwrap();
+        let mut full = InMemorySampleWorkspace::with_policy(block, RamWorkspacePolicy::FullWidth).unwrap();
+        let initial = full.resident_bytes();
+        compact.finish_level(3, &[1, 3]).unwrap();
+        full.finish_level(3, &[1, 3]).unwrap();
+        assert_eq!(compact.resident_bytes(), initial / 2);
+        assert_eq!(full.resident_bytes(), initial);
+        assert_eq!(compact.peak_resident_bytes(), initial);
+        let expected = full.read_family_columns(SampleFamily::YTest, 3, &[1, 3]).unwrap();
+        let actual = compact.read_family_columns(SampleFamily::YTest, 3, &[1, 3]).unwrap();
+        assert_eq!(expected.data(), actual.data());
+        assert!(compact.read_family_columns(SampleFamily::YTest, 3, &[0]).is_err());
+        assert!(full.read_family_columns(SampleFamily::YTest, 3, &[0]).is_ok());
+    }
+
+    #[test]
+    fn shared_batch_snapshot_preserves_complex_values_across_updates_and_compaction() {
+        use rlst::base_types::c64;
+        let matrix = || {
+            DynArray::from_shape_and_vec(
+                [5, 4],
+                (0..20).map(|i| c64::new(i as f64, -(i as f64))).collect(),
+            )
+        };
+        let mut ram = InMemorySampleWorkspace::new(SampleBlock {
+            y_test: matrix(),
+            y_sketch: matrix(),
+            z_test: None,
+            z_sketch: None,
+        })
+        .unwrap();
+        let snapshot = ram.batch_snapshot(3, &[3, 1]).unwrap();
+        let delta = DynArray::from_shape_and_vec([2, 1], vec![c64::new(1., 2.); 2]);
+        ram.add_family_window(SampleFamily::YTest, 1, 2, &[3], &delta)
+            .unwrap();
+        ram.finish_level(4, &[1, 3]).unwrap();
+        let before = snapshot.read_columns(1, 2, &[3, 1]).unwrap().y_test;
+        let after = ram
+            .read_family_window(SampleFamily::YTest, 1, 2, &[3, 1])
+            .unwrap();
+        assert_eq!(before.stride(), [1, 2]);
+        assert_eq!(after.stride(), [1, 2]);
+        assert_eq!(before[[0, 0]], c64::new(16., -16.));
+        assert_eq!(after[[0, 0]], c64::new(17., -14.));
+        assert_eq!(before[[1, 1]], after[[1, 1]]);
+        assert!(snapshot.read_columns(2, 2, &[3]).is_err());
     }
 }

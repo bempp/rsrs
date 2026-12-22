@@ -51,6 +51,20 @@ pub enum TileSchedulingPolicy {
     MemoryFirst,
 }
 
+/// Physical RAM storage and activation policy; sample budgets are independent.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RamWorkspacePolicy {
+    /// Eagerly update loaded rows and compact inactive columns at each level.
+    #[default]
+    Compact,
+    /// Eagerly update loaded rows while retaining original-width allocations.
+    FullWidth,
+    /// Retain original-width allocations; update only the active row prefix.
+    /// Newly activated rows replay all completed factors in execution order.
+    Legacy,
+}
+
 impl Default for RankSelection {
     fn default() -> Self {
         Self::Tolerance { tolerance: 1.0e-6 }
@@ -203,16 +217,43 @@ impl TreeConfiguration {
     }
 }
 
+/// A number keeps the additive policy of existing configuration files.
+/// A percentage uses the integer arithmetic of legacy tolerance runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Oversampling {
+    Fixed(usize),
+    Percentage { legacy_percentage: usize },
+}
+
+impl From<usize> for Oversampling {
+    fn from(rows: usize) -> Self {
+        Self::Fixed(rows)
+    }
+}
+
+impl Oversampling {
+    pub fn budget(self, base: usize, round_fixed_to_five: bool) -> usize {
+        let padding = match self {
+            Self::Fixed(p) if round_fixed_to_five => crate::scheduling::effective_sample_oversampling(p),
+            Self::Fixed(p) => p,
+            Self::Percentage { legacy_percentage } => (base / 100).saturating_mul(legacy_percentage),
+        };
+        base.saturating_add(padding)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SamplingConfiguration {
+    pub ram_workspace_policy: RamWorkspacePolicy,
     pub rows: Option<usize>,
     /// Python/Rust shared policy for consuming the selected immutable bundle.
     pub sample_use: SampleUse,
     /// Global floor for the fixed-rank sample budget. If it exceeds the
     /// predicted per-level budget, every cycle uses the same full prefix.
     pub minimum_rows: usize,
-    pub oversampling: usize,
+    pub oversampling: Oversampling,
     pub diagonal_oversampling: usize,
     pub validate_before_factorization: bool,
     pub fail_if_insufficient: bool,
@@ -253,10 +294,11 @@ pub struct SamplingConfiguration {
 impl Default for SamplingConfiguration {
     fn default() -> Self {
         Self {
+            ram_workspace_policy: RamWorkspacePolicy::Compact,
             rows: None,
             sample_use: SampleUse::FullCache,
             minimum_rows: 0,
-            oversampling: 8,
+            oversampling: 8.into(),
             diagonal_oversampling: 16,
             validate_before_factorization: true,
             fail_if_insufficient: true,
@@ -500,6 +542,18 @@ impl Default for RsrsConfiguration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversampling_budget_matches_cardinal_and_keeps_fixed_padding() {
+        let percentage: Oversampling = serde_json::from_str(r#"{"legacy_percentage":8}"#).unwrap();
+        let fixed: Oversampling = serde_json::from_str("8").unwrap();
+        for (base, expected) in [(99, 99), (100, 108), (312, 336), (790, 846), (1612, 1740)] {
+            assert_eq!(percentage.budget(base, false), expected);
+            assert_eq!(percentage.budget(base, true), expected);
+            assert_eq!(fixed.budget(base, false), base + 8);
+            assert_eq!(fixed.budget(base, true), base + 10);
+        }
+    }
 
     #[test]
     fn defaults_preserve_historical_leaf_size_and_regularization() {

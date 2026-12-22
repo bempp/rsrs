@@ -43,6 +43,17 @@ pub(crate) struct SquareBlockSnapshot<Item> {
 impl<Item: Lapack> SquareBlock<Item> {
     pub(crate) fn snapshot(&self) -> Result<SquareBlockSnapshot<Item>, String> {
         let dimension = self.dimension();
+        if let Self::Dense { matrix, inverse } | Self::LuHybrid { matrix, inverse } = self {
+            return Ok(SquareBlockSnapshot {
+                version: 1,
+                dimension,
+                matrix: matrix.data().expect("owned block is contiguous").to_vec(),
+                inverse: inverse
+                    .data()
+                    .expect("owned inverse is contiguous")
+                    .to_vec(),
+            });
+        }
         let mut matrix = DynArray::<Item, 2>::from_shape([dimension, dimension]);
         let mut inverse = DynArray::<Item, 2>::from_shape([dimension, dimension]);
         for index in 0..dimension {
@@ -86,16 +97,9 @@ impl<Item: Lapack> SquareBlock<Item> {
         if snapshot.matrix.len() != expected || snapshot.inverse.len() != expected {
             return Err("square block snapshot payload has invalid length".into());
         }
-        let mut matrix = DynArray::<Item, 2>::from_shape([snapshot.dimension, snapshot.dimension]);
-        let mut inverse = DynArray::<Item, 2>::from_shape([snapshot.dimension, snapshot.dimension]);
-        matrix
-            .data_mut()
-            .expect("owned diagonal blocks are contiguous")
-            .copy_from_slice(&snapshot.matrix);
-        inverse
-            .data_mut()
-            .expect("owned diagonal blocks are contiguous")
-            .copy_from_slice(&snapshot.inverse);
+        let shape = [snapshot.dimension, snapshot.dimension];
+        let matrix = DynArray::from_shape_and_vec(shape, snapshot.matrix);
+        let inverse = DynArray::from_shape_and_vec(shape, snapshot.inverse);
         Self::dense(matrix, inverse)
     }
 
@@ -213,24 +217,10 @@ impl<Item: Lapack> SquareBlock<Item> {
                 inverse: inv,
             } => {
                 let block = if inverse { inv } else { matrix };
-                let [rows, columns] = target.shape();
-                let mut result = DynArray::<Item, 2>::from_shape([rows, columns]);
-                for row in 0..rows {
-                    for column in 0..columns {
-                        let mut value = Item::zero();
-                        for inner in 0..rows {
-                            let coefficient = match mode {
-                                FactorMode::NoTrans => block[[row, inner]],
-                                FactorMode::Transpose => block[[inner, row]],
-                                FactorMode::Adjoint => block[[inner, row]].conj(),
-                                FactorMode::Conjugate => block[[row, inner]].conj(),
-                            };
-                            value += coefficient * target[[inner, column]];
-                        }
-                        result[[row, column]] = value;
-                    }
-                }
-                target.fill_from(&result);
+                let result = crate::elementary_factor::local_block_product(
+                    block, target.shape()[1], mode, |row, col| target[[row, col]],
+                );
+                *target = result;
                 Ok(())
             }
             Self::Lu(factors) => {

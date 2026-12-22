@@ -206,8 +206,9 @@ fn options() -> SampledFactorizationOptions<Complex64> {
         regularization,
     };
     SampledFactorizationOptions {
+        ram_workspace_policy: Default::default(),
         sample_use: rsrs::core::configuration::SampleUse::FullCache,
-        sample_oversampling: 8,
+        sample_oversampling: 8.into(),
         fail_if_insufficient: true,
         nullification: NullificationMethod::Projection {
             solver: RegularizedLeastSquaresMethod::Cholesky,
@@ -326,6 +327,7 @@ fn compare_disk_and_memory(rank: Option<RankSelection>) {
             IdMethod::Rrqr,
             // Force non-prefix row windows on all four complex sample families.
             SampledFactorizationOptions {
+                ram_workspace_policy: Default::default(),
                 maximum_batch_workspace_bytes: Some(1024),
                 ..configuration
             },
@@ -398,4 +400,35 @@ fn compare_disk_and_memory(rank: Option<RankSelection>) {
             }
         }
     }
+}
+
+#[test]
+fn grouped_disk_updates_keep_overlap_order_and_reduce_cache_reads() {
+    use rsrs::core::sample_workspace::{MutableSampleWorkspace, SampleFamily};
+    let (rows, n) = (9, 6);
+    let operator = matrix(n);
+    let (ys, y) = generated(rows, n, TestFamily::Y);
+    let (zs, z) = generated(rows, n, TestFamily::Z);
+    let raw_dir = tempfile::tempdir().unwrap();
+    let raw = raw_dir.path().join("raw.h5");
+    write_cache(&raw, ys, zs, &sketches(&operator, &y, false, false),
+        &sketches(&operator, &z, true, true));
+    let budget = rows * 2 * std::mem::size_of::<Complex64>() + 2 * std::mem::size_of::<usize>();
+    let mut sequential = Hdf5SampleWorkspace::create_complex(&raw, raw_dir.path().join("seq"), rows, 2, budget).unwrap();
+    let mut grouped = Hdf5SampleWorkspace::create_complex(&raw, raw_dir.path().join("group"), rows, 2, budget).unwrap();
+    let columns = [0, 2, 0, 4];
+    let first = DynArray::<Complex64, 2>::from_shape_and_vec([5, 4],
+        (0..20).map(|i| Complex64::new(i as f64 * 0.025, 0.125)).collect());
+    let second = DynArray::<Complex64, 2>::from_shape_and_vec([5, 4],
+        (0..20).map(|i| Complex64::new(-0.125, i as f64 * 0.05)).collect());
+    for values in [&first, &second] {
+        sequential.add_family_window(SampleFamily::YSketch, 2, 5, &columns, values).unwrap();
+    }
+    grouped.add_family_windows(SampleFamily::YSketch, 2, 5,
+        &[(&columns, &first), (&columns, &second)]).unwrap();
+    assert!(grouped.io_statistics().read_blocks < sequential.io_statistics().read_blocks);
+    let all = (0..n).collect::<Vec<_>>();
+    let a = sequential.read_family_columns(SampleFamily::YSketch, rows, &all).unwrap();
+    let b = grouped.read_family_columns(SampleFamily::YSketch, rows, &all).unwrap();
+    assert_eq!(a.data().unwrap(), b.data().unwrap());
 }

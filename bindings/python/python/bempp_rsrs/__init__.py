@@ -130,11 +130,13 @@ def sample_plan(
         # point while allowing callers to choose a stricter topology budget.
         max_fine_keys = int(tree.get("max_fine_keys", np.asarray(points).shape[0]))
         minimum_level = int(tree.get("minimum_level", 1))
+        padding = options.get("sampling", {}).get("oversampling", 8)
+        percentage = isinstance(padding, Mapping)
         required = int(tetraleaf_fixed_rank_sample_rows(
             np.asarray(points, dtype=np.float64), maximum_level, max_fine_keys,
             minimum_level, int(rank.get("value", rank.get("rank", 0))),
-            int(options.get("sampling", {}).get("oversampling", 8)),
-            int(options.get("sampling", {}).get("minimum_rows", 0)),
+            int(padding["legacy_percentage"] if percentage else padding),
+            int(options.get("sampling", {}).get("minimum_rows", 0)), percentage,
         ))
         dimension = int(np.asarray(points).shape[0])
     else:
@@ -217,10 +219,15 @@ class _Factors:
         # target operators and FMMs used before or after this call retain their
         # own OpenMP/BLAS settings.
         with threadpool_limits(limits=self._blas_threads, user_api="blas"):
-            return self._native.matmat(values, **kwargs)
+            values = np.asarray(values)
+            if self._dtype.kind == "f" and np.iscomplexobj(values):
+                re = self._native.matmat(np.asarray(values.real, dtype=self._dtype), **kwargs)
+                im = self._native.matmat(np.asarray(values.imag, dtype=self._dtype), **kwargs)
+                return re + 1j * im
+            return self._native.matmat(np.asarray(values, dtype=self._dtype), **kwargs)
 
     def matvec(self, values: Any, **kwargs: Any) -> Any:
-        array = np.asarray(values, dtype=self._dtype)
+        array = np.asarray(values)
         result = self.matmat(array.reshape((-1, 1)), **kwargs)
         return np.asarray(result)[:, 0]
 
@@ -367,11 +374,14 @@ class _Session:
     def factorize_bundle(self, samples: SampleBundle) -> _Factors:
         """Factorize one validated :class:`SampleBundle` in this session."""
         samples.validate(dimension=self.dimension)
+        if self._dtype.kind == "f" and np.iscomplexobj(samples.y_test):
+            raise TypeError("complex sample bundles require a complex RSRS session")
         return self.factorize(
             np.asarray(samples.y_test, dtype=self._dtype),
             np.asarray(samples.y_sketch, dtype=self._dtype),
             None if samples.z_test is None else np.asarray(samples.z_test, dtype=self._dtype),
             None if samples.z_sketch is None else np.asarray(samples.z_sketch, dtype=self._dtype),
+            z_adjoint=samples.z_convention == SampleConvention.ADJOINT,
         )
 
     def factorize_sketches(self, *args: Any, **kwargs: Any) -> _Factors:

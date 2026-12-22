@@ -30,7 +30,7 @@ class RsrsFactors:
         return np.dtype(self._native.dtype)
 
     def apply(self, values, *, transpose=False, conjugate=False, inverse=False):
-        array = np.ascontiguousarray(values, dtype=self.dtype)
+        array = np.asarray(values)
         if array.ndim not in (1, 2):
             raise ValueError("factor input must be a vector or matrix")
         result = self._native.matmat(

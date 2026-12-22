@@ -31,9 +31,40 @@ pub(crate) fn commit_right_update<Item: RlstScalar>(
     target: &mut DynArray<Item, 2>,
     update: IndexedRightUpdate<Item>,
 ) {
-    for row in 0..target.shape()[0] {
-        for (local_column, &global_column) in update.indices.iter().enumerate() {
-            target[[row, global_column]] += update.values[[row, local_column]];
+    let rows = target.shape()[0];
+    let target_stride = target.stride()[1];
+    let source_stride = update.values.stride()[1];
+    let source = update.values.data().expect("owned update panel is contiguous");
+    let target = target.data_mut().expect("owned sample panel is contiguous");
+    for (local, global) in update.indices.into_iter().enumerate() {
+        let dst = &mut target[global * target_stride..global * target_stride + rows];
+        let src = &source[local * source_stride..local * source_stride + rows];
+        for (dst, src) in dst.iter_mut().zip(src) {
+            *dst += *src;
+        }
+    }
+}
+
+/// Copy a transposed panel in cache-sized tiles without a second allocation.
+pub(crate) fn transpose_panel_into<Item: RlstScalar>(
+    source: &DynArray<Item, 2>,
+    target: &mut DynArray<Item, 2>,
+    negate: bool,
+) {
+    let [rows, columns] = source.shape();
+    assert_eq!(target.shape(), [columns, rows]);
+    let source_stride = source.stride()[1];
+    let target_stride = target.stride()[1];
+    let input = source.data().expect("owned source panel is contiguous");
+    let output = target.data_mut().expect("owned destination panel is contiguous");
+    for row_start in (0..rows).step_by(32) {
+        for col_start in (0..columns).step_by(32) {
+            for row in row_start..(row_start + 32).min(rows) {
+                for col in col_start..(col_start + 32).min(columns) {
+                    let value = input[col * source_stride + row];
+                    output[row * target_stride + col] = if negate { -value } else { value };
+                }
+            }
         }
     }
 }
@@ -45,6 +76,69 @@ pub enum FactorMode {
     Transpose,
     Adjoint,
     Conjugate,
+}
+
+/// Multiply a small column-major factor by one or more RHS. The caller can
+/// address a dense RHS or supply the source rows of an indexed factor.
+pub(crate) fn local_block_product<Item: RlstScalar>(
+    block: &DynArray<Item, 2>,
+    rhs_columns: usize,
+    mode: FactorMode,
+    rhs: impl Fn(usize, usize) -> Item,
+) -> DynArray<Item, 2> {
+    let [m, n] = block.shape();
+    let transposed = matches!(mode, FactorMode::Transpose | FactorMode::Adjoint);
+    let conjugate = Item::IS_COMPLEX && matches!(mode, FactorMode::Conjugate | FactorMode::Adjoint);
+    let (outputs, inputs) = if transposed { (n, m) } else { (m, n) };
+    let mut result = DynArray::<Item, 2>::from_shape([outputs, rhs_columns]);
+    if outputs == 0 || inputs == 0 || rhs_columns == 0 {
+        return result;
+    }
+    let matrix = block.data().expect("owned factor is contiguous");
+    let stride = block.stride()[1];
+    let mut gathered = Vec::new();
+    for (j, output) in result
+        .data_mut()
+        .unwrap()
+        .chunks_exact_mut(outputs)
+        .enumerate()
+    {
+        if transposed {
+            // Each factor column is one dot product. Read the indexed RHS
+            // once per local block instead of gathering it for every dot.
+            gathered.clear();
+            gathered.extend((0..inputs).map(|i| rhs(i, j)));
+            for (i, value) in output.iter_mut().enumerate() {
+                let col = &matrix[i * stride..i * stride + inputs];
+                if conjugate {
+                    for (&a, &x) in col.iter().zip(&gathered) {
+                        *value += a.conj() * x;
+                    }
+                } else {
+                    for (&a, &x) in col.iter().zip(&gathered) {
+                        *value += a * x;
+                    }
+                }
+            }
+        } else {
+            // Vector lanes carry independent outputs. Each output sums its
+            // input terms in the original order, including for complex data.
+            for i in 0..inputs {
+                let x = rhs(i, j);
+                let col = &matrix[i * stride..i * stride + outputs];
+                if conjugate {
+                    for (y, &a) in output.iter_mut().zip(col) {
+                        *y += a.conj() * x;
+                    }
+                } else {
+                    for (y, &a) in output.iter_mut().zip(col) {
+                        *y += a * x;
+                    }
+                }
+            }
+        }
+    }
+    result
 }
 
 /// Portable representation of an elementary factor.  The matrix payload is
@@ -103,11 +197,8 @@ impl<Item: RlstScalar> ElementaryFactor<Item> {
         if snapshot.update.len() != snapshot.rows.saturating_mul(snapshot.columns) {
             return Err("elementary factor snapshot payload has invalid length".into());
         }
-        let mut update = DynArray::<Item, 2>::from_shape([snapshot.rows, snapshot.columns]);
-        update
-            .data_mut()
-            .expect("owned factor updates are contiguous")
-            .copy_from_slice(&snapshot.update);
+        let update =
+            DynArray::from_shape_and_vec([snapshot.rows, snapshot.columns], snapshot.update);
         Self::new(
             snapshot.dimension,
             snapshot.source_indices,
@@ -202,22 +293,9 @@ impl<Item: RlstScalar> ElementaryFactor<Item> {
                 (&self.target_indices, &self.source_indices)
             }
         };
-        let mut delta = DynArray::<Item, 2>::from_shape([destination.len(), columns]);
-        for output in 0..destination.len() {
-            for column in 0..columns {
-                let mut value = Item::zero();
-                for input in 0..source.len() {
-                    let coefficient = match mode {
-                        FactorMode::NoTrans => self.update[[output, input]],
-                        FactorMode::Conjugate => self.update[[output, input]].conj(),
-                        FactorMode::Transpose => self.update[[input, output]],
-                        FactorMode::Adjoint => self.update[[input, output]].conj(),
-                    };
-                    value += coefficient * target[[source[input], column]];
-                }
-                delta[[output, column]] = value;
-            }
-        }
+        let mut delta = local_block_product(&self.update, columns, mode, |i, j| {
+            target[[source[i], j]]
+        });
         if inverse {
             for value in delta
                 .data_mut()
@@ -257,10 +335,12 @@ impl<Item: RlstScalar> ElementaryFactor<Item> {
         };
         let rows = target.shape()[0];
         let mut gathered = DynArray::<Item, 2>::from_shape([rows, source.len()]);
-        for row in 0..rows {
-            for (local, &global) in source.iter().enumerate() {
-                gathered[[row, local]] = target[[row, global]];
-            }
+        let stride = target.stride()[1];
+        let input = target.data().expect("owned input panel is contiguous");
+        let output = gathered.data_mut().expect("owned gather panel is contiguous");
+        for (local, &global) in source.iter().enumerate() {
+            output[local * rows..(local + 1) * rows]
+                .copy_from_slice(&input[global * stride..global * stride + rows]);
         }
         self.right_update_gathered(&gathered, mode, inverse)
     }
@@ -291,19 +371,22 @@ impl<Item: RlstScalar> ElementaryFactor<Item> {
         assert_eq!(gathered.shape()[1], source.len());
         let rows = gathered.shape()[0];
         let mut delta = DynArray::<Item, 2>::from_shape([rows, destination.len()]);
-        for row in 0..rows {
-            for output in 0..destination.len() {
-                let mut value = Item::zero();
-                for input in 0..source.len() {
-                    let coefficient = match mode {
-                        FactorMode::NoTrans => self.update[[input, output]],
-                        FactorMode::Conjugate => self.update[[input, output]].conj(),
-                        FactorMode::Transpose => self.update[[output, input]],
-                        FactorMode::Adjoint => self.update[[output, input]].conj(),
-                    };
-                    value += gathered[[row, input]] * coefficient;
+        // One column of the gathered window and one output column are
+        // contiguous. Accumulate in the same source order as the scalar dot.
+        let input = gathered.data().expect("gathered panel is contiguous");
+        let output_values = delta.data_mut().expect("delta is contiguous");
+        for output in 0..destination.len() {
+            let target = &mut output_values[output * rows..(output + 1) * rows];
+            for col in 0..source.len() {
+                let coefficient = match mode {
+                    FactorMode::NoTrans => self.update[[col, output]],
+                    FactorMode::Conjugate => self.update[[col, output]].conj(),
+                    FactorMode::Transpose => self.update[[output, col]],
+                    FactorMode::Adjoint => self.update[[output, col]].conj(),
+                };
+                for (out, &value) in target.iter_mut().zip(&input[col * rows..(col + 1) * rows]) {
+                    *out += value * coefficient;
                 }
-                delta[[row, output]] = value;
             }
         }
         if inverse {
@@ -319,6 +402,37 @@ impl<Item: RlstScalar> ElementaryFactor<Item> {
             indices: destination.clone(),
             values: delta,
         }
+    }
+}
+
+impl<Item: RlstScalar + rlst::Gemm> ElementaryFactor<Item> {
+    /// Use a matrix kernel when a sample update has enough work to amortise
+    /// BLAS dispatch. Small factors retain the contiguous accumulation loop.
+    pub(crate) fn right_update_gathered_blas(
+        &self,
+        gathered: &DynArray<Item, 2>,
+        mode: FactorMode,
+        inverse: bool,
+    ) -> IndexedRightUpdate<Item> {
+        use rlst::{base_types::TransMode, MultInto};
+        let source = self.right_source_indices(mode);
+        assert_eq!(gathered.shape()[1], source.len());
+        let rows = gathered.shape()[0];
+        let (destination, trans) = match mode {
+            FactorMode::NoTrans => (&self.source_indices, TransMode::NoTrans),
+            FactorMode::Transpose => (&self.target_indices, TransMode::Trans),
+            FactorMode::Adjoint => (&self.target_indices, TransMode::ConjTrans),
+            FactorMode::Conjugate => return self.right_update_gathered(gathered, mode, inverse),
+        };
+        let work = rows.saturating_mul(source.len()).saturating_mul(destination.len());
+        if work < 262_144 {
+            return self.right_update_gathered(gathered, mode, inverse);
+        }
+        let alpha = if inverse { -Item::one() } else { Item::one() };
+        let values = DynArray::<Item, 2>::from_shape([rows, destination.len()]).mult_into(
+            TransMode::NoTrans, trans, alpha, gathered.r(), self.update.r(), Item::zero(),
+        );
+        IndexedRightUpdate { indices: destination.clone(), values }
     }
 }
 
@@ -388,6 +502,85 @@ impl<Item: RlstScalar> FactorSequence<Item> {
 mod tests {
     use super::*;
     use rlst::base_types::c64;
+
+    #[test]
+    fn blas_sample_updates_preserve_complex_modes_and_inverse_sign() {
+        let rank = 36;
+        let width = 64;
+        let rows = 128;
+        let update = DynArray::<c64, 2>::from_shape_and_vec([rank, width],
+            (0..rank * width).map(|i| c64::new((i % 37) as f64 / 37.0, (i % 19) as f64 / 19.0)).collect());
+        let factor = ElementaryFactor::new(rank + width, (rank..rank + width).collect(),
+            (0..rank).collect(), update).unwrap();
+        for mode in [FactorMode::NoTrans, FactorMode::Transpose, FactorMode::Adjoint, FactorMode::Conjugate] {
+            let cols = factor.right_source_indices(mode).len();
+            let input = DynArray::<c64, 2>::from_shape_and_vec([rows, cols],
+                (0..rows * cols).map(|i| c64::new((i % 11) as f64 / 11.0, -(i as f64) / 500.0)).collect());
+            for inverse in [false, true] {
+                let expected = factor.right_update_gathered(&input, mode, inverse);
+                let actual = factor.right_update_gathered_blas(&input, mode, inverse);
+                assert_eq!(actual.indices, expected.indices);
+                for (&a, &b) in actual.values.data().unwrap().iter().zip(expected.values.data().unwrap()) {
+                    assert!((a - b).abs() < 2.0e-12 * b.abs().max(1.0));
+                }
+            }
+        }
+    }
+
+    /// Run separately from correctness tests on an otherwise idle machine.
+    #[test]
+    #[ignore = "native update kernel timing"]
+    fn benchmark_rectangular_update_kernels() {
+        use rlst::{base_types::TransMode, MultInto};
+        use std::{hint::black_box, time::Instant};
+
+        macro_rules! compare {
+            ($scalar:ty, $make:expr, $label:expr) => {{
+                let make = $make;
+                for (rows, rank, width) in [(336, 8, 32), (918, 36, 128),
+                                             (918, 72, 256), (3838, 64, 256)] {
+                    let input = DynArray::<$scalar, 2>::from_shape_and_vec(
+                        [rows, rank], (0..rows * rank).map(make).collect(),
+                    );
+                    let coefficients = DynArray::<$scalar, 2>::from_shape_and_vec(
+                        [rank, width], (0..rank * width).map(make).collect(),
+                    );
+                    let factor = ElementaryFactor::new(rank + width, (rank..rank + width).collect(),
+                        (0..rank).collect(), coefficients).unwrap();
+                    let loop_product = || factor.right_update_gathered(&input, FactorMode::NoTrans, false).values;
+                    let gemm_product = || DynArray::<$scalar, 2>::from_shape([rows, width])
+                        .mult_into(TransMode::NoTrans, TransMode::NoTrans,
+                            <$scalar as num::One>::one(), input.r(), factor.update().r(),
+                            <$scalar as num::Zero>::zero());
+                    let reference = gemm_product();
+                    let actual = loop_product();
+                    let mut error = 0.0f64;
+                    let mut scale = 0.0f64;
+                    for (&a, &b) in actual.data().unwrap().iter().zip(reference.data().unwrap()) {
+                        error += (a - b).abs().powi(2);
+                        scale += b.abs().powi(2);
+                    }
+                    let relative = (error / scale.max(f64::MIN_POSITIVE)).sqrt();
+                    assert!(relative < 1.0e-12);
+                    let mut timings = [Vec::new(), Vec::new()];
+                    for repetition in 0..11 {
+                        for method in [repetition % 2, (repetition + 1) % 2] {
+                            let started = Instant::now();
+                            let result = if method == 0 { loop_product() } else { gemm_product() };
+                            black_box(result);
+                            timings[method].push(started.elapsed().as_secs_f64());
+                        }
+                    }
+                    for values in &mut timings { values.sort_by(f64::total_cmp); }
+                    println!("scalar={} rows={rows} rank={rank} width={width} loop_seconds={} gemm_seconds={} relative_error={relative}",
+                        $label, timings[0][5], timings[1][5]);
+                }
+            }};
+        }
+        compare!(f64, |i: usize| ((i * 17 + 11) % 101) as f64 / 101.0 - 0.5, "f64");
+        compare!(c64, |i: usize| c64::new(((i * 17 + 11) % 101) as f64 / 101.0 - 0.5,
+            ((i * 29 + 7) % 97) as f64 / 97.0 - 0.5), "c64");
+    }
 
     #[test]
     fn elementary_factor_snapshot_round_trip() {

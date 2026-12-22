@@ -222,8 +222,9 @@ fn benchmark_nullification(matrix: &DynArray<c64, 2>, points: &[[f64; 3]], seed:
                 &plan,
                 IdMethod::Rrqr,
                 SampledFactorizationOptions {
+                    ram_workspace_policy: Default::default(),
                     sample_use: rsrs_core::configuration::SampleUse::FullCache,
-                    sample_oversampling: 8,
+                    sample_oversampling: 8.into(),
                     fail_if_insufficient: true,
                     nullification,
                     near_extraction: extraction,

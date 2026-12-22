@@ -43,13 +43,29 @@ pub enum IdCombination {
     Concat,
 }
 
-/// One owned transfer block. Arrays are row-major in the conceptual sense:
-/// `(sample, operator_coordinate)`; `DynArray` owns the actual storage.
+/// Owned column-major panels indexed by (sample, operator coordinate).
 pub struct SampleBlock<Item: RlstScalar> {
     pub y_test: DynArray<Item, 2>,
     pub y_sketch: DynArray<Item, 2>,
     pub z_test: Option<DynArray<Item, 2>>,
     pub z_sketch: Option<DynArray<Item, 2>>,
+}
+
+// An externally retained batch snapshot must continue to see its original
+// values. Normal factorization releases the snapshot before updating and
+// Arc::make_mut can then use the resident allocation without cloning.
+impl<Item: RlstScalar> Clone for SampleBlock<Item> {
+    fn clone(&self) -> Self {
+        let copy = |a: &DynArray<Item, 2>| {
+            DynArray::from_shape_and_vec(a.shape(), a.data().unwrap().to_vec())
+        };
+        Self {
+            y_test: copy(&self.y_test),
+            y_sketch: copy(&self.y_sketch),
+            z_test: self.z_test.as_ref().map(copy),
+            z_sketch: self.z_sketch.as_ref().map(copy),
+        }
+    }
 }
 
 impl<Item: RlstScalar> SampleBlock<Item> {
@@ -111,6 +127,13 @@ pub trait SampleProvider<Item: RlstScalar> {
     ) -> Result<SampleBlock<Item>, Self::Error> {
         let block = self.read_block(first_row, rows)?;
         Ok(copy_sample_columns(&block, global_columns))
+    }
+
+    /// A compact batch snapshot and its global-to-local map, when available.
+    fn compact_resident_block(
+        &self,
+    ) -> Option<(&SampleBlock<Item>, &std::collections::HashMap<usize, usize>)> {
+        None
     }
 
     /// Borrow an already resident sample block when available. Algorithms use
@@ -194,6 +217,68 @@ fn copy_sample_columns<Item: RlstScalar>(
         z_test: block.z_test.as_ref().map(copy),
         z_sketch: block.z_sketch.as_ref().map(copy),
     }
+}
+
+enum SelectedBlock<'a, Item: RlstScalar> {
+    Borrowed(&'a SampleBlock<Item>),
+    Owned(SampleBlock<Item>),
+}
+
+impl<Item: RlstScalar> std::ops::Deref for SelectedBlock<'_, Item> {
+    type Target = SampleBlock<Item>;
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Borrowed(block) => block,
+            Self::Owned(block) => block,
+        }
+    }
+}
+
+fn select_samples<'a, Item: RlstScalar, P: SampleProvider<Item>>(
+    provider: &'a P,
+    rows: usize,
+    allow_prefix: bool,
+    target: &[usize],
+    near: &[usize],
+) -> Result<(SelectedBlock<'a, Item>, Vec<usize>, Vec<usize>), SampleError> {
+    if let Some((block, map)) = provider
+        .compact_resident_block()
+        .filter(|(block, _)| block.rows() == rows || (allow_prefix && block.rows() > rows))
+    {
+        let local = |indices: &[usize]| {
+            indices
+                .iter()
+                .map(|key| {
+                    map.get(key).copied().ok_or_else(|| {
+                        SampleError::Provider(format!(
+                            "missing global column {key} in batch snapshot"
+                        ))
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()
+        };
+        return Ok((SelectedBlock::Borrowed(block), local(target)?, local(near)?));
+    }
+    if let Some(block) = provider
+        .resident_block()
+        .filter(|block| block.rows() == rows || (allow_prefix && block.rows() > rows))
+    {
+        if block.dimension() != provider.dimension() {
+            return Err(SampleError::InvalidShape(
+                "resident sample dimension differs from provider".into(),
+            ));
+        }
+        return Ok((
+            SelectedBlock::Borrowed(block),
+            target.to_vec(),
+            near.to_vec(),
+        ));
+    }
+    let (required, target, near) = compact_column_indices(target, near);
+    let block = provider
+        .read_columns(0, rows, &required)
+        .map_err(|err| SampleError::Provider(err.to_string()))?;
+    Ok((SelectedBlock::Owned(block), target, near))
 }
 
 fn compact_column_indices(
@@ -436,36 +521,15 @@ where
             available: provider.available_rows(),
         });
     }
-    let resident = provider
-        .resident_block()
-        .filter(|block| block.rows() == sample_rows);
-    let (required_columns, target_columns, near_columns) =
-        compact_column_indices(target_indices, near_indices);
-    let owned = if resident.is_none() {
-        Some(
-            provider
-                .read_columns(0, sample_rows, &required_columns)
-                .map_err(|error| SampleError::Provider(error.to_string()))?,
-        )
-    } else {
-        None
-    };
-    let block = resident.unwrap_or_else(|| owned.as_ref().expect("owned sample block is present"));
+    let (selected, target, near) =
+        select_samples(provider, sample_rows, true, target_indices, near_indices)?;
+    let block = &*selected;
     block.validate()?;
-    let target_columns = if resident.is_some() {
-        target_indices
-    } else {
-        &target_columns
-    };
-    let near_columns = if resident.is_some() {
-        near_indices
-    } else {
-        &near_columns
-    };
-    let mut y_test_near = workspace.take_panel_a([block.y_test.shape()[0], near_indices.len()]);
+    let target_columns = target.as_slice();
+    let near_columns = near.as_slice();
+    let mut y_test_near = workspace.take_panel_a([sample_rows, near_indices.len()]);
     select_columns_into(&block.y_test, near_columns, false, &mut y_test_near);
-    let mut y_sketch_target =
-        workspace.take_panel_b([block.y_sketch.shape()[0], target_indices.len()]);
+    let mut y_sketch_target = workspace.take_panel_b([sample_rows, target_indices.len()]);
     select_columns_into(&block.y_sketch, target_columns, false, &mut y_sketch_target);
     let y_result = solve_regularized_least_squares_with_workspace(
         &y_test_near,
@@ -490,10 +554,9 @@ where
             let conjugate_z = provider.z_mode() == ZMode::Adjoint;
             let z_test = block.z_test.as_ref().ok_or(SampleError::MissingZ)?;
             let z_sketch = block.z_sketch.as_ref().ok_or(SampleError::MissingZ)?;
-            let mut z_test_near = workspace.take_panel_a([z_test.shape()[0], near_indices.len()]);
+            let mut z_test_near = workspace.take_panel_a([sample_rows, near_indices.len()]);
             select_columns_into(z_test, near_columns, conjugate_z, &mut z_test_near);
-            let mut z_sketch_target =
-                workspace.take_panel_b([z_sketch.shape()[0], target_indices.len()]);
+            let mut z_sketch_target = workspace.take_panel_b([sample_rows, target_indices.len()]);
             select_columns_into(z_sketch, target_columns, conjugate_z, &mut z_sketch_target);
             let z_result = solve_regularized_least_squares_with_workspace(
                 &z_test_near,
@@ -642,39 +705,17 @@ where
             available: provider.available_rows(),
         });
     }
-    let resident = provider
-        .resident_block()
-        .filter(|block| block.rows() == sample_rows);
-    let (required_columns, compact_target, compact_near) =
-        compact_column_indices(target_indices, near_indices);
-    let owned = if resident.is_none() {
-        Some(
-            provider
-                .read_columns(0, sample_rows, &required_columns)
-                .map_err(|error| SampleError::Provider(error.to_string()))?,
-        )
-    } else {
-        None
-    };
-    let block = resident.unwrap_or_else(|| owned.as_ref().expect("owned sample block is present"));
+    let (selected, target, near) = select_samples(
+        provider,
+        sample_rows,
+        matches!(nullification, NullificationMethod::Projection { .. }),
+        target_indices,
+        near_indices,
+    )?;
+    let block = &*selected;
     block.validate()?;
-    if resident.is_some() && block.dimension() != provider.dimension() {
-        return Err(SampleError::InvalidShape(format!(
-            "sample block dimension {} differs from provider dimension {}",
-            block.dimension(),
-            provider.dimension()
-        )));
-    }
-    let target_columns = if resident.is_some() {
-        target_indices
-    } else {
-        &compact_target
-    };
-    let near_columns = if resident.is_some() {
-        near_indices
-    } else {
-        &compact_near
-    };
+    let target_columns = target.as_slice();
+    let near_columns = near.as_slice();
     let conjugate_z = provider.z_mode() == ZMode::Adjoint;
     let nullification_started = std::time::Instant::now();
     let (combined, y_report, z_report) = match nullification {
@@ -683,6 +724,7 @@ where
             regularization,
         } => projection_candidate(
             block,
+            sample_rows,
             target_columns,
             near_columns,
             combination,
@@ -794,6 +836,7 @@ type ProjectionCandidateResult<Item, Real> = (
 #[allow(clippy::too_many_arguments)]
 fn projection_candidate<Item>(
     block: &SampleBlock<Item>,
+    sample_rows: usize,
     target_indices: &[usize],
     near_indices: &[usize],
     combination: IdCombination,
@@ -806,7 +849,6 @@ where
     Item: MatrixId + Gemm + HermitianRankK,
     Item::Real: Into<Item>,
 {
-    let sample_rows = block.rows();
     let y_offset = 0;
     let z_offset = if combination == IdCombination::Concat {
         sample_rows
@@ -832,11 +874,12 @@ where
                 conjugate,
                 &mut candidate,
                 row_offset,
+                sample_rows,
             );
             if near_indices.is_empty() {
                 return Ok(None);
             }
-            let mut near_test = workspace.take_panel_a([test.shape()[0], near_indices.len()]);
+            let mut near_test = workspace.take_panel_a([sample_rows, near_indices.len()]);
             select_columns_into(test, near_indices, conjugate, &mut near_test);
             let result = project_regularized_least_squares_row_block_with_workspace(
                 &near_test,
@@ -1026,13 +1069,8 @@ fn select_columns_into<Item: RlstScalar>(
     conjugate: bool,
     result: &mut DynArray<Item, 2>,
 ) {
-    assert_eq!(result.shape(), [source.shape()[0], indices.len()]);
-    for (local, &global) in indices.iter().enumerate() {
-        for row in 0..source.shape()[0] {
-            let value = source[[row, global]];
-            result[[row, local]] = if conjugate { value.conj() } else { value };
-        }
-    }
+    let rows = result.shape()[0];
+    select_columns_into_row_block(source, indices, conjugate, result, 0, rows);
 }
 
 fn select_columns_into_row_block<Item: RlstScalar>(
@@ -1041,13 +1079,27 @@ fn select_columns_into_row_block<Item: RlstScalar>(
     conjugate: bool,
     result: &mut DynArray<Item, 2>,
     first_row: usize,
+    rows: usize,
 ) {
-    assert!(first_row.saturating_add(source.shape()[0]) <= result.shape()[0]);
+    assert!(rows <= source.shape()[0] && first_row.saturating_add(rows) <= result.shape()[0]);
     assert_eq!(result.shape()[1], indices.len());
+    let in_stride = source.stride()[1];
+    let out_stride = result.stride()[1];
+    let input = source.data().expect("owned sample panel is contiguous");
+    let output = result
+        .data_mut()
+        .expect("owned destination panel is contiguous");
     for (local, &global) in indices.iter().enumerate() {
-        for row in 0..source.shape()[0] {
-            let value = source[[row, global]];
-            result[[first_row + row, local]] = if conjugate { value.conj() } else { value };
+        let from = global * in_stride;
+        let to = local * out_stride + first_row;
+        let src = &input[from..from + rows];
+        let dst = &mut output[to..to + rows];
+        if conjugate && Item::IS_COMPLEX {
+            for (a, b) in dst.iter_mut().zip(src) {
+                *a = b.conj();
+            }
+        } else {
+            dst.copy_from_slice(src);
         }
     }
 }

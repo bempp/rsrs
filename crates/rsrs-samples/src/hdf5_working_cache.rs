@@ -627,8 +627,11 @@ impl Hdf5WorkingStore {
             let group = file
                 .create_group(&format!("working/{}", family_name(family)))
                 .map_err(backend)?;
+            // Mutable blocks are read over their active row prefix. Larger
+            // row chunks reduce HDF5 metadata and per-chunk I/O overhead.
+            // Keep each split-complex chunk near 512 KiB or smaller.
             let chunk = (
-                self.rows.clamp(1, 30),
+                self.rows.clamp(1, (65536 / self.block_columns.max(1)).max(1)),
                 if columns.is_empty() || self.block_columns == 0 {
                     1
                 } else {

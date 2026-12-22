@@ -32,10 +32,11 @@ pub struct PivotOptions<Real> {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SampledFactorizationOptions<Item: RlstScalar> {
+    pub ram_workspace_policy: crate::configuration::RamWorkspacePolicy,
     /// Shared cache-consumption policy selected by the Python runner.
     pub sample_use: SampleUse,
-    /// Additive safety padding used by the native per-level budget checks.
-    pub sample_oversampling: usize,
+    /// Safety padding used by the native per-level budget checks.
+    pub sample_oversampling: crate::configuration::Oversampling,
     /// Whether falling below a native budget is an error or a user-authorized
     /// capped run whose measured accuracy may be worse.
     pub fail_if_insufficient: bool,
