@@ -5,6 +5,8 @@ edition = "2021"
 license = "BSD-3-Clause"
 
 [features]
+faer-backend = ["rsrs-core/faer-backend"]
+faer-parallel = ["faer-backend", "rsrs-core/faer-parallel"]
 default = []
 tetraleaf = ["dep:tetraleaf-octree"]
 

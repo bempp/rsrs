@@ -22,3 +22,5 @@ extern crate blas_src;
 extern crate lapack_src;
 #[cfg(target_os = "linux")]
 extern crate openblas_src;
+
+pub mod dense_execution;

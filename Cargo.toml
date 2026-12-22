@@ -17,15 +17,15 @@ default-members = [
 resolver = "2"
 
 [workspace.dependencies]
-rlst = { git = "https://github.com/ignacia-fp/rlst.git", rev = "cf50fef82455e15417019fe0963ae3b3bae0dfdf" }
+rlst = { git = "https://github.com/ignacia-fp/rlst.git", rev = "8a916036cbb56d2151fcd1cf26b30884c2f8b3fb" }
 
 # Keep transitive crates that request the crates.io RLST package on the same
 # refactored fork used by this workspace. This avoids duplicate rlst/rlst-
 # proc-macro packages with identical versions but different sources, which
 # Cargo cannot vendor into a single offline source tree.
 [patch.crates-io]
-rlst = { git = "https://github.com/ignacia-fp/rlst.git", rev = "cf50fef82455e15417019fe0963ae3b3bae0dfdf" }
-rlst-proc-macro = { git = "https://github.com/ignacia-fp/rlst.git", rev = "cf50fef82455e15417019fe0963ae3b3bae0dfdf" }
+rlst = { git = "https://github.com/ignacia-fp/rlst.git", rev = "8a916036cbb56d2151fcd1cf26b30884c2f8b3fb" }
+rlst-proc-macro = { git = "https://github.com/ignacia-fp/rlst.git", rev = "8a916036cbb56d2151fcd1cf26b30884c2f8b3fb" }
 
 [profile.release]
 debug = 1

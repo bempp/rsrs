@@ -68,6 +68,9 @@ fn runtime_logging_enabled() -> bool {
 
 fn with_worker_workspace<Item, ResultValue>(
     reuse: bool,
+    dense_level: usize,
+    dense_jobs: usize,
+    dense_work: usize,
     worker_workspaces: &[Mutex<RegularizedLeastSquaresWorkspace<Item>>],
     operation: impl FnOnce(
         &mut RegularizedLeastSquaresWorkspace<Item>,
@@ -78,20 +81,19 @@ where
 {
     if reuse {
         let worker_index = rayon::current_thread_index().unwrap_or(0);
-        // Nested Rayon work can re-enter this worker while an outer task
-        // retains its scratch panel. Waiting on that panel would deadlock
-        // the suspended outer task. A contended slot gets independent scratch.
+        // Nested Rayon work may re-enter a slot still borrowed by its parent.
+        // Retain cached scratch when available, without waiting on that parent.
         match worker_workspaces[worker_index].try_lock() {
-            Ok(mut workspace) => operation(&mut workspace),
-            Err(std::sync::TryLockError::WouldBlock) => {
-                operation(&mut RegularizedLeastSquaresWorkspace::default())
-            }
+            Ok(mut workspace) => crate::dense_execution::scope_at_level(
+                dense_level, dense_jobs, dense_work, || operation(&mut workspace)),
+            Err(std::sync::TryLockError::WouldBlock) => crate::dense_execution::scope_at_level(
+                dense_level, dense_jobs, dense_work,
+                || operation(&mut RegularizedLeastSquaresWorkspace::default())),
             Err(std::sync::TryLockError::Poisoned(_)) => Err(
-                SampledCycleError::InvalidPlan("worker workspace lock is poisoned".into()),
-            ),
+                SampledCycleError::InvalidPlan("worker workspace lock is poisoned".into())),
         }
     } else {
-        operation(&mut RegularizedLeastSquaresWorkspace::default())
+        crate::dense_execution::scope_at_level(dense_level, dense_jobs, dense_work, || operation(&mut RegularizedLeastSquaresWorkspace::default()))
     }
 }
 
@@ -467,6 +469,7 @@ fn commit_resident_updates<Item: rlst::RlstScalar + Send + Sync>(
 }
 
 fn parallel_workspace_right_updates<Item, Workspace, Cycle, Sources, Update>(
+    dense_level: usize,
     pool: &rayon::ThreadPool,
     workspace: &mut Workspace,
     family: SampleFamily,
@@ -562,7 +565,8 @@ where
                         values[local * count..(local + 1) * count]
                             .copy_from_slice(&data[first..first + count]);
                     }
-                    let panel = update(cycle, gathered)?;
+                    let work = count.saturating_mul(source.len()).saturating_mul(destination.len());
+                    let panel = crate::dense_execution::scope_at_level(dense_level, group.len(), work, || update(cycle, gathered))?;
                     debug_assert_eq!(panel.indices, destination);
                     Ok(panel)
                 }).collect::<Result<Vec<_>, SampledCycleError>>())
@@ -588,6 +592,7 @@ where
 }
 
 fn parallel_update_id_workspace<Item, Workspace>(
+    dense_level: usize,
     pool: &rayon::ThreadPool,
     cycles: &[&ElementaryFactor<Item>],
     workspace: &mut Workspace,
@@ -603,6 +608,7 @@ where
     let has_z = workspace.has_z();
     let mut apply = |family, mode, opposite, inverse| {
         parallel_workspace_right_updates(
+        dense_level,
             pool,
             workspace,
             family,
@@ -648,6 +654,7 @@ where
 }
 
 fn parallel_update_completed_lu_workspace<Item, Workspace>(
+    dense_level: usize,
     pool: &rayon::ThreadPool,
     cycles: &[&SampledSkeletonizationCycle<Item>],
     workspace: &mut Workspace,
@@ -660,6 +667,7 @@ where
     Workspace: MutableSampleWorkspace<Item>,
 {
     parallel_workspace_right_updates(
+        dense_level,
         pool,
         workspace,
         SampleFamily::YTest,
@@ -675,6 +683,7 @@ where
         |cycle, input| cycle.upper_right_update_gathered(input, FactorMode::Transpose, false),
     )?;
     parallel_workspace_right_updates(
+        dense_level,
         pool,
         workspace,
         SampleFamily::YSketch,
@@ -691,6 +700,7 @@ where
     )?;
     if workspace.has_z() {
         parallel_workspace_right_updates(
+        dense_level,
             pool,
             workspace,
             SampleFamily::ZTest,
@@ -706,6 +716,7 @@ where
             |cycle, input| cycle.lower_right_update_gathered(input, FactorMode::NoTrans, false),
         )?;
         parallel_workspace_right_updates(
+        dense_level,
             pool,
             workspace,
             SampleFamily::ZSketch,
@@ -757,9 +768,9 @@ where
                     .map(|entry| entry.cycle.sample_id_factor())
                     .collect::<Vec<_>>();
                 let lus = batch.iter().map(|entry| &entry.cycle).collect::<Vec<_>>();
-                parallel_update_id_workspace(pool, &ids, suffix, rows, budget, batch[0].cycle.adjoint_id)
+                parallel_update_id_workspace(batch[0].level, pool, &ids, suffix, rows, budget, batch[0].cycle.adjoint_id)
                     .map_err(|error| SampleError::Provider(error.to_string()))?;
-                parallel_update_completed_lu_workspace(pool, &lus, suffix, rows, budget)
+                parallel_update_completed_lu_workspace(batch[0].level, pool, &lus, suffix, rows, budget)
                     .map_err(|error| SampleError::Provider(error.to_string()))?;
                 for cycle in lus {
                     for &index in cycle.redundant_indices() {
@@ -1826,6 +1837,7 @@ where
                                 .map(|&task_index| (task_index, Arc::clone(&state))),
                         );
                     }
+                    let dense_jobs = wave_jobs.len();
                     let mut kernel_times = vec![(0.0, 0.0); wave_jobs.len()];
                     let mut wave_prepared = pool.install(|| {
                         wave_jobs
@@ -1842,6 +1854,9 @@ where
                                 let started = Instant::now();
                                 let prepared = match with_worker_workspace(
                                     options.reuse_worker_workspaces,
+                                    planned_level.level,
+                                    dense_jobs,
+                                    local_sample_rows.saturating_mul(near.len()).saturating_mul(near.len()),
                                     &worker_workspaces,
                                     |workspace| {
                                         let result = SampledSkeletonizationCycle::prepare_ranked_with_options_and_workspace(
@@ -1895,6 +1910,7 @@ where
                     .map(|(_, cycle, _, _, _, _, _, _)| cycle.sample_id_factor())
                     .collect::<Vec<_>>();
                 parallel_update_id_workspace(
+                    planned_level.level,
                     &pool,
                     &prepared_cycles,
                     workspace,
@@ -1939,6 +1955,7 @@ where
                             )
                         }));
                     }
+                    let dense_jobs = wave_jobs.len();
                     let mut extraction_times = vec![0.0; wave_jobs.len()];
                     let mut wave_computed = pool.install(|| {
                         wave_jobs
@@ -1958,6 +1975,9 @@ where
                                     let started = Instant::now();
                                     let cycle = with_worker_workspace(
                                         options.reuse_worker_workspaces,
+                                        planned_level.level,
+                                        dense_jobs,
+                                        local_sample_rows.saturating_mul(near.len()).saturating_mul(near.len()),
                                         &worker_workspaces,
                                         |workspace| {
                                             let result = SampledSkeletonizationCycle::finish_after_id_with_workspace(
@@ -2041,6 +2061,7 @@ where
                     .map(|(cycle, _, _)| cycle)
                     .collect::<Vec<_>>();
                 parallel_update_completed_lu_workspace(
+                    planned_level.level,
                     &pool,
                     &completed_cycles,
                     workspace,
@@ -2433,7 +2454,7 @@ where
         let extraction_started = Instant::now();
         if !active_indices.is_empty() {
             let state = workspace.batch_snapshot(final_sample_rows, &active_indices)?;
-            let blocks = extract_sampled_near_blocks_with_symmetry(
+            let blocks = crate::dense_execution::scope_at_level(plan.levels.last().map_or(0, |l| l.level.saturating_sub(1)), rayon_threads, 0, || extract_sampled_near_blocks_with_symmetry(
                 &state,
                 final_sample_rows,
                 &active_indices,
@@ -2441,7 +2462,7 @@ where
                 options.diagonal_extraction.regularization,
                 options.diagonal_extraction.solver,
                 symmetry,
-            )?;
+            ))?;
             let mut final_block = blocks.target_by_near;
             let half = Item::real(0.5).into();
             for row in 0..active_indices.len() {
@@ -2454,11 +2475,11 @@ where
                 IndexedDiagonalBlock::new(
                     dimension,
                     active_indices.clone(),
-                    SquareBlock::from_pivot_method(
+                    crate::dense_execution::scope_at_level(plan.levels.last().map_or(0, |l| l.level.saturating_sub(1)), rayon_threads, 0, || SquareBlock::from_pivot_method(
                         &final_block,
                         options.diagonal_pivot.method,
                         options.diagonal_pivot.shift,
-                    )
+                    ))
                     .map_err(|error| SampledCycleError::LinearAlgebra(error.to_string()))?,
                 )
                 .map_err(SampledCycleError::InvalidPlan)?,
@@ -2653,6 +2674,7 @@ where
         if !inverse {
             for batch in &batches {
                 self.apply_left_batch(
+                    inverse,
                     &mut result,
                     batch.clone(),
                     CycleFactor::Id,
@@ -2660,6 +2682,7 @@ where
                     false,
                 )?;
                 self.apply_left_batch(
+                    inverse,
                     &mut result,
                     batch.clone(),
                     CycleFactor::Upper,
@@ -2667,9 +2690,10 @@ where
                     false,
                 )?;
             }
-            self.apply_diagonal_left(&mut result, FactorMode::NoTrans, false)?;
+            self.apply_diagonal_left(inverse, &mut result, FactorMode::NoTrans, false)?;
             for batch in batches.iter().rev() {
                 self.apply_left_batch(
+                    inverse,
                     &mut result,
                     batch.clone(),
                     CycleFactor::Lower,
@@ -2677,6 +2701,7 @@ where
                     false,
                 )?;
                 self.apply_left_batch(
+                    inverse,
                     &mut result,
                     batch.clone(),
                     CycleFactor::Id,
@@ -2687,6 +2712,7 @@ where
         } else {
             for batch in &batches {
                 self.apply_left_batch(
+                    inverse,
                     &mut result,
                     batch.clone(),
                     CycleFactor::Id,
@@ -2694,6 +2720,7 @@ where
                     true,
                 )?;
                 self.apply_left_batch(
+                    inverse,
                     &mut result,
                     batch.clone(),
                     CycleFactor::Lower,
@@ -2701,9 +2728,10 @@ where
                     true,
                 )?;
             }
-            self.apply_diagonal_left(&mut result, FactorMode::NoTrans, true)?;
+            self.apply_diagonal_left(inverse, &mut result, FactorMode::NoTrans, true)?;
             for batch in batches.iter().rev() {
                 self.apply_left_batch(
+                    inverse,
                     &mut result,
                     batch.clone(),
                     CycleFactor::Upper,
@@ -2711,6 +2739,7 @@ where
                     true,
                 )?;
                 self.apply_left_batch(
+                    inverse,
                     &mut result,
                     batch.clone(),
                     CycleFactor::Id,
@@ -2724,6 +2753,7 @@ where
 
     fn apply_left_batch(
         &self,
+        operation_inverse: bool,
         target: &mut DynArray<Item, 2>,
         batch: std::ops::Range<usize>,
         factor: CycleFactor,
@@ -2735,13 +2765,19 @@ where
     {
         use rayon::prelude::*;
         let input: &DynArray<Item, 2> = target;
+        let jobs = batch.len();
+        let rhs = input.shape()[1];
         let updates = self.apply_pool.install(|| {
             self.cycles[batch]
                 .par_iter()
-                .map(|executed| match factor {
+                .map(|executed| {
+                    let width = executed.cycle.skeleton_indices().len() + executed.cycle.redundant_indices().len();
+                    let work = rhs.saturating_mul(width).saturating_mul(width);
+                    crate::dense_execution::scope_application(operation_inverse, rhs, jobs, work, || match factor {
                     CycleFactor::Id => Ok(executed.cycle.id_left_update(input, mode, inverse)),
                     CycleFactor::Lower => executed.cycle.lower_left_update(input, mode, inverse),
                     CycleFactor::Upper => executed.cycle.upper_left_update(input, mode, inverse),
+                })
                 })
                 .collect::<Result<Vec<_>, _>>()
         })?;
@@ -2753,6 +2789,7 @@ where
 
     fn apply_diagonal_left(
         &self,
+        operation_inverse: bool,
         target: &mut DynArray<Item, 2>,
         mode: FactorMode,
         inverse: bool,
@@ -2762,13 +2799,15 @@ where
     {
         use rayon::prelude::*;
         let input: &DynArray<Item, 2> = target;
+        let rhs = input.shape()[1];
         let updates = self.apply_pool.install(|| {
             self.diagonal
                 .par_iter()
                 .map(|block| {
-                    block
+                    let work = ((block.storage_bytes() as usize) / std::mem::size_of::<Item>()).saturating_mul(rhs);
+                    crate::dense_execution::scope_application(operation_inverse, rhs, self.diagonal.len(), work, || block
                         .left_update(input, mode, inverse)
-                        .map_err(|error| SampledCycleError::LinearAlgebra(error.to_string()))
+                        .map_err(|error| SampledCycleError::LinearAlgebra(error.to_string())))
                 })
                 .collect::<Result<Vec<_>, _>>()
         })?;
@@ -2790,6 +2829,7 @@ where
         if !inverse {
             for batch in &batches {
                 self.apply_right_batch(
+                    inverse,
                     result,
                     batch.clone(),
                     CycleFactor::Id,
@@ -2797,6 +2837,7 @@ where
                     false,
                 )?;
                 self.apply_right_batch(
+                    inverse,
                     result,
                     batch.clone(),
                     CycleFactor::Lower,
@@ -2804,9 +2845,10 @@ where
                     false,
                 )?;
             }
-            self.apply_diagonal_right(result, FactorMode::NoTrans, false)?;
+            self.apply_diagonal_right(inverse, result, FactorMode::NoTrans, false)?;
             for batch in batches.iter().rev() {
                 self.apply_right_batch(
+                    inverse,
                     result,
                     batch.clone(),
                     CycleFactor::Upper,
@@ -2814,6 +2856,7 @@ where
                     false,
                 )?;
                 self.apply_right_batch(
+                    inverse,
                     result,
                     batch.clone(),
                     CycleFactor::Id,
@@ -2824,6 +2867,7 @@ where
         } else {
             for batch in &batches {
                 self.apply_right_batch(
+                    inverse,
                     result,
                     batch.clone(),
                     CycleFactor::Id,
@@ -2831,6 +2875,7 @@ where
                     true,
                 )?;
                 self.apply_right_batch(
+                    inverse,
                     result,
                     batch.clone(),
                     CycleFactor::Upper,
@@ -2838,9 +2883,10 @@ where
                     true,
                 )?;
             }
-            self.apply_diagonal_right(result, FactorMode::NoTrans, true)?;
+            self.apply_diagonal_right(inverse, result, FactorMode::NoTrans, true)?;
             for batch in batches.iter().rev() {
                 self.apply_right_batch(
+                    inverse,
                     result,
                     batch.clone(),
                     CycleFactor::Lower,
@@ -2848,6 +2894,7 @@ where
                     true,
                 )?;
                 self.apply_right_batch(
+                    inverse,
                     result,
                     batch.clone(),
                     CycleFactor::Id,
@@ -2861,6 +2908,7 @@ where
 
     fn apply_right_batch(
         &self,
+        operation_inverse: bool,
         target: &mut DynArray<Item, 2>,
         batch: std::ops::Range<usize>,
         factor: CycleFactor,
@@ -2872,13 +2920,19 @@ where
     {
         use rayon::prelude::*;
         let input: &DynArray<Item, 2> = target;
+        let jobs = batch.len();
+        let rhs = input.shape()[0];
         let updates = self.apply_pool.install(|| {
             self.cycles[batch]
                 .par_iter()
-                .map(|executed| match factor {
+                .map(|executed| {
+                    let width = executed.cycle.skeleton_indices().len() + executed.cycle.redundant_indices().len();
+                    let work = rhs.saturating_mul(width).saturating_mul(width);
+                    crate::dense_execution::scope_application(operation_inverse, rhs, jobs, work, || match factor {
                     CycleFactor::Id => Ok(executed.cycle.id_right_update(input, mode, inverse)),
                     CycleFactor::Lower => executed.cycle.lower_right_update(input, mode, inverse),
                     CycleFactor::Upper => executed.cycle.upper_right_update(input, mode, inverse),
+                })
                 })
                 .collect::<Result<Vec<_>, _>>()
         })?;
@@ -2890,6 +2944,7 @@ where
 
     fn apply_diagonal_right(
         &self,
+        operation_inverse: bool,
         target: &mut DynArray<Item, 2>,
         mode: FactorMode,
         inverse: bool,
@@ -2899,13 +2954,15 @@ where
     {
         use rayon::prelude::*;
         let input: &DynArray<Item, 2> = target;
+        let rhs = input.shape()[0];
         let updates = self.apply_pool.install(|| {
             self.diagonal
                 .par_iter()
                 .map(|block| {
-                    block
+                    let work = ((block.storage_bytes() as usize) / std::mem::size_of::<Item>()).saturating_mul(rhs);
+                    crate::dense_execution::scope_application(operation_inverse, rhs, self.diagonal.len(), work, || block
                         .right_update(input, mode, inverse)
-                        .map_err(|error| SampledCycleError::LinearAlgebra(error.to_string()))
+                        .map_err(|error| SampledCycleError::LinearAlgebra(error.to_string())))
                 })
                 .collect::<Result<Vec<_>, _>>()
         })?;
@@ -3272,6 +3329,7 @@ mod tests {
             })
             .unwrap();
             parallel_workspace_right_updates(
+                0,
                 &pool,
                 &mut workspace,
                 SampleFamily::YTest,
@@ -3838,11 +3896,9 @@ mod tests {
 
     #[test]
     fn reused_worker_workspace_allows_nested_entry() {
-        let workspaces = vec![Mutex::new(
-            RegularizedLeastSquaresWorkspace::<f64>::default(),
-        )];
-        let result = with_worker_workspace(true, &workspaces, |_| {
-            with_worker_workspace(true, &workspaces, |_| Ok(17))
+        let workspaces = vec![Mutex::new(RegularizedLeastSquaresWorkspace::<f64>::default())];
+        let result = with_worker_workspace(true, 0, 1, 1, &workspaces, |_| {
+            with_worker_workspace(true, 0, 1, 1, &workspaces, |_| Ok(17))
         });
         assert_eq!(result.unwrap(), 17);
     }

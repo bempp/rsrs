@@ -408,8 +408,27 @@ where
     let [rows, columns] = a.shape();
     debug_assert_ne!(method, RegularizedLeastSquaresMethod::Svd);
     workspace.normal.resize_in_place([columns, columns]);
-    Item::hermitian_rank_k(
-        UpLo::Upper,
+    // Preserve an experimental ablation for matched-layout benchmarks.
+    // Read once per process; production calls do not repeatedly query the environment.
+    static CHOLESKY_GRAM: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+    let (lower, discard) = if method == RegularizedLeastSquaresMethod::Cholesky {
+        *CHOLESKY_GRAM.get_or_init(|| match std::env::var("RSRS_EXPERIMENT_CHOLESKY_GRAM").as_deref() {
+            Ok("upper-preserve") => (false, false),
+            Ok("lower-preserve") => (true, false),
+            Ok("lower-discard") | Err(_) => (true, true),
+            Ok(other) => panic!("invalid Cholesky Gram layout: {other}"),
+        })
+    } else { (false, false) };
+    // Cholesky consumes only the lower triangle, matching faer's native
+    // column-major factorisation. Its opposite triangle is dead workspace.
+    // Keep the established upper-triangle Gram path for LU.
+    let gram = if discard {
+        Item::hermitian_rank_k_discard_opposite_triangle
+    } else {
+        Item::hermitian_rank_k
+    };
+    gram(
+        if lower { UpLo::Lower } else { UpLo::Upper },
         TransMode::ConjTrans,
         columns,
         rows,
@@ -452,7 +471,8 @@ where
         }
         RegularizedLeastSquaresMethod::Cholesky => {
             let owned = std::mem::replace(normal, DynArray::from_shape([0, 0]));
-            let factors = CholeskyDecomposition::from_owned_packed(owned, UpLo::Upper)?;
+            let factors = CholeskyDecomposition::from_owned_packed(owned,
+                if lower { UpLo::Lower } else { UpLo::Upper })?;
             factors.solve_in_place(&mut workspace.projected_rhs)?;
             workspace.normal = factors.into_factor();
         }
@@ -789,5 +809,115 @@ mod tests {
             a.data().expect("panel A is contiguous").as_ptr(),
             b.data().expect("panel B is contiguous").as_ptr()
         );
+    }
+}
+
+#[cfg(all(test, feature = "faer-parallel"))]
+mod backend_comparison {
+    use super::*;
+    use rlst::RlstScalar;
+    use rlst::{base_types::{c32, c64}, dense::backend::{
+        DenseBackend, DenseBackendPolicy, with_dense_backend_policy,
+    }};
+    use std::{hint::black_box, num::NonZeroUsize, time::Instant};
+
+    fn value(index: usize) -> f64 {
+        let mut bits = (index as u64).wrapping_add(0x9e3779b97f4a7c15);
+        bits = (bits ^ (bits >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+        bits = (bits ^ (bits >> 27)).wrapping_mul(0x94d049bb133111eb);
+        (((bits ^ (bits >> 31)) >> 11) as f64) / ((1u64 << 53) as f64) - 0.5
+    }
+
+    #[test]
+    #[ignore = "isolated least-squares backend timing"]
+    fn compare_nullification_and_extraction_backends() {
+        macro_rules! compare {
+            ($scalar:ty, $make:expr, $label:expr, $allowed:expr) => {{
+                let make = $make;
+                for (rows, columns, rhs_columns) in [(336, 40, 32), (918, 73, 64), (1663, 128, 64)] {
+                    let a = DynArray::<$scalar, 2>::from_shape_and_vec([rows, columns],
+                        (0..rows * columns).map(|i| make(value(i), value(i + 92171))).collect());
+                    let rhs = DynArray::<$scalar, 2>::from_shape_and_vec([rows, rhs_columns],
+                        (0..rows * rhs_columns).map(|i| make(value(i + 31871), value(i + 61169))).collect());
+                    for method in [RegularizedLeastSquaresMethod::Lu,
+                                   RegularizedLeastSquaresMethod::Cholesky,
+                                   RegularizedLeastSquaresMethod::Svd] {
+                        for tolerance in [1.0e-16, 1.0e-4] {
+                            let regularization = Regularization {
+                                mode: RegularizationMode::Historical,
+                                relative: <$scalar as RlstScalar>::real(tolerance),
+                                absolute_floor: <$scalar as RlstScalar>::real(0.0),
+                            };
+                            let policies = [DenseBackendPolicy::uniform(DenseBackend::Lapack),
+                                            DenseBackendPolicy::uniform(DenseBackend::Faer)];
+                            let mut solve_work = [RegularizedLeastSquaresWorkspace::default(),
+                                                  RegularizedLeastSquaresWorkspace::default()];
+                            let mut project_work = [RegularizedLeastSquaresWorkspace::default(),
+                                                    RegularizedLeastSquaresWorkspace::default()];
+                            let mut solved = Vec::new();
+                            let mut projected = Vec::new();
+                            let mut effective = Vec::new();
+                            for (backend, policy) in policies.iter().enumerate() {
+                                let (x, report) = with_dense_backend_policy(*policy, ||
+                                    solve_regularized_least_squares_with_workspace(
+                                        &a, &rhs, regularization, method, &mut solve_work[backend])).unwrap();
+                                let mut residual = DynArray::new_from(&rhs);
+                                with_dense_backend_policy(*policy, ||
+                                    project_regularized_least_squares_with_workspace(
+                                        &a, &mut residual, regularization, method, &mut project_work[backend])).unwrap();
+                                solved.push(x);
+                                projected.push(residual);
+                                effective.push(report.effective_regularization);
+                            }
+                            let difference = |left: &DynArray<$scalar, 2>, right: &DynArray<$scalar, 2>| {
+                                let mut error = 0.0f64;
+                                let mut scale = 0.0f64;
+                                for (&x, &y) in left.data().unwrap().iter().zip(right.data().unwrap()) {
+                                    error += (RlstScalar::abs(x-y) as f64).powi(2);
+                                    scale += (RlstScalar::abs(y) as f64).powi(2);
+                                }
+                                (error / scale.max(f64::MIN_POSITIVE)).sqrt()
+                            };
+                            let coefficient_difference = difference(&solved[1], &solved[0]);
+                            let projection_difference = difference(&projected[1], &projected[0]);
+                            assert!(coefficient_difference < $allowed, "coefficient difference {coefficient_difference}");
+                            assert!(projection_difference < $allowed, "projection difference {projection_difference}");
+                            let mut solve_times = [Vec::new(), Vec::new()];
+                            let mut project_times = [Vec::new(), Vec::new()];
+                            for repeat in 0..7 {
+                                for backend in [repeat % 2, (repeat + 1) % 2] {
+                                    let started = Instant::now();
+                                    let result = with_dense_backend_policy(policies[backend], ||
+                                        solve_regularized_least_squares_with_workspace(
+                                            &a, &rhs, regularization, method, &mut solve_work[backend])).unwrap();
+                                    black_box(result);
+                                    solve_times[backend].push(started.elapsed().as_secs_f64());
+                                    let mut residual = DynArray::new_from(&rhs);
+                                    let started = Instant::now();
+                                    let report = with_dense_backend_policy(policies[backend], ||
+                                        project_regularized_least_squares_with_workspace(
+                                            &a, &mut residual, regularization, method, &mut project_work[backend])).unwrap();
+                                    black_box(report);
+                                    black_box(residual);
+                                    project_times[backend].push(started.elapsed().as_secs_f64());
+                                }
+                            }
+                            for times in solve_times.iter_mut().chain(project_times.iter_mut()) {
+                                times.sort_by(f64::total_cmp);
+                            }
+                            println!("lstsq scalar={} method={method:?} rows={rows} columns={columns} rhs={rhs_columns} tolerance={tolerance} lapack_solve={} faer_solve={} lapack_projection={} faer_projection={} coefficient_difference={coefficient_difference} projection_difference={projection_difference} lapack_regularization={} faer_regularization={}",
+                                $label, solve_times[0][3], solve_times[1][3], project_times[0][3],
+                                project_times[1][3], effective[0], effective[1]);
+                        }
+                    }
+                }
+            }};
+        }
+        rlst::threading::with_faer_threads(NonZeroUsize::new(1).unwrap(), || {
+            compare!(f64, |re: f64, _im: f64| re, "f64", 1.0e-10);
+            compare!(c64, |re: f64, im: f64| c64::new(re, im), "c64", 1.0e-10);
+            compare!(f32, |re: f64, _im: f64| re as f32, "f32", 2.0e-4);
+            compare!(c32, |re: f64, im: f64| c32::new(re as f32, im as f32), "c32", 2.0e-4);
+        });
     }
 }

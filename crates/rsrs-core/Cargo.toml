@@ -4,6 +4,11 @@ version = "0.1.0"
 edition = "2021"
 license = "BSD-3-Clause"
 
+[features]
+default = []
+faer-backend = ["rlst/faer-backend"]
+faer-parallel = ["faer-backend", "rlst/faer-parallel"]
+
 [dependencies]
 num = "0.4"
 rlst.workspace = true
