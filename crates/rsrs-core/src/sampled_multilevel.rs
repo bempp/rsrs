@@ -7,7 +7,7 @@ use crate::{
     },
     diagonal_block::{IndexedDiagonalBlock, IndexedDiagonalBlockSnapshot, SquareBlock},
     elementary_factor::{
-        commit_left_update, commit_right_update, ElementaryFactor, FactorMode, IndexedRightUpdate,
+        ElementaryFactor, FactorMode, IndexedRightUpdate,
     },
     interpolative_decomposition::IdMethod,
     regularized_least_squares::{
@@ -34,6 +34,8 @@ use crate::{
     scheduling::{FactorizationPlan, PlannedLevel},
     streaming::{CheckpointStore, StreamingCheckpoint},
 };
+#[cfg(test)]
+use crate::elementary_factor::commit_right_update;
 use num::Zero;
 use rlst::{
     dense::{array::DynArray, linalg::lapack::interpolative_decomposition::MatrixId},
@@ -294,6 +296,37 @@ where
     diagonal: &'a [IndexedDiagonalBlock<Item>],
 }
 
+fn read_factor_file<Item: DeserializeOwned>(path: &std::path::Path) -> std::io::Result<(
+    SampledMultilevelFactorizationSnapshot<Item>, Option<crate::factor_segments::State>)> {
+    if !crate::factor_segments::is_segmented(path)? {
+        return CheckpointStore::new(path).read_payload().map(|snapshot| (snapshot,None));
+    }
+    let mut cycles = Vec::new(); let mut diagonal = Vec::new(); let mut dimension = None;
+    let (state,manifest) = crate::factor_segments::State::read::<SampledMultilevelFactorizationSnapshot<Item>>(
+        path,std::any::type_name::<Item>(),|mut payload, cycle_count, diagonal_count| {
+            if payload.version != 1 || payload.cycles.len()!=cycle_count || payload.diagonal.len()!=diagonal_count
+                || !payload.active_indices.is_empty() || dimension.is_some_and(|n| n!=payload.dimension) {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,"inconsistent factor segment payload"));
+            }
+            dimension=Some(payload.dimension);
+            cycles.append(&mut payload.cycles); diagonal.append(&mut payload.diagonal);
+            Ok(())
+        })?;
+    if dimension.is_some_and(|n| n!=manifest.dimension) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,"factor segment dimension mismatch"));
+    }
+    Ok((SampledMultilevelFactorizationSnapshot { version:1,dimension:manifest.dimension,
+        cycles,active_indices:manifest.active_indices,diagonal },Some(state)))
+}
+
+fn segmented_checkpoints_requested() -> std::io::Result<bool> {
+    match std::env::var("RSRS_CHECKPOINT_FORMAT").unwrap_or_else(|_|"json".into()).as_str() {
+        "json" => Ok(false), "segments" => Ok(true),
+        other => Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,
+            format!("unknown RSRS_CHECKPOINT_FORMAT {other:?}; expected json or segments"))),
+    }
+}
+
 fn serialize_cycles<Item, S>(
     cycles: &[ExecutedSampledCycle<Item>],
     serializer: S,
@@ -341,6 +374,8 @@ pub struct SampledMultilevelFactorization<Item: MatrixId + Lapack> {
     active_indices: Vec<usize>,
     diagonal: Vec<IndexedDiagonalBlock<Item>>,
     apply_pool: rayon::ThreadPool,
+    checkpoint_segments: Option<crate::factor_segments::State>,
+    application_schedules: crate::application_commit::Schedules,
 }
 
 #[derive(Clone, Copy)]
@@ -542,6 +577,18 @@ where
             required.dedup();
             positions.extend(required.iter().copied().enumerate().map(|(local, global)| (global, local)));
         }
+        // Compaction cannot occur inside this update group. Resolve the active
+        // column map once, rather than hashing every source in every row tile.
+        let source_offsets = {
+            let map = workspace.resident_family(family)
+                .map(|(_, map)| map).unwrap_or(&positions);
+            group.iter().map(|cycle| {
+                indices(cycle).0.iter().map(|global| {
+                    map.get(global).copied().ok_or_else(|| SampleError::InvalidShape(
+                        format!("sample update requested inactive column {global}")))
+                }).collect::<Result<Vec<_>, _>>()
+            }).collect::<Result<Vec<_>, _>>()?
+        };
         let row_step = if workspace.supports_row_windows() {
             (budget / width_bytes.max(1)).clamp(1, rows)
         } else {
@@ -549,18 +596,16 @@ where
         };
         for start in (0..rows).step_by(row_step) {
             let count = row_step.min(rows - start);
-            let compute = |input: &DynArray<Item, 2>, pos: &HashMap<usize, usize>, offset: usize| {
+            let compute = |input: &DynArray<Item, 2>, offset: usize| {
                 let stride = input.stride()[1];
                 let data = input.data().expect("resident window is contiguous");
-                pool.install(|| group.par_iter().map_init(
+                pool.install(|| group.par_iter().zip(&source_offsets).map_init(
                     || DynArray::<Item, 2>::from_shape([0, 0]),
-                    |gathered, cycle| {
+                    |gathered, (cycle, offsets)| {
                     let (source, destination) = indices(cycle);
                     gathered.resize_in_place([count, source.len()]);
                     let values = gathered.data_mut().expect("gathered panel is contiguous");
-                    for (local, global) in source.iter().enumerate() {
-                        let col = pos.get(global).ok_or_else(|| SampleError::InvalidShape(
-                            format!("sample update requested inactive column {global}")))?;
+                    for (local, &col) in offsets.iter().enumerate() {
                         let first = col * stride + offset;
                         values[local * count..(local + 1) * count]
                             .copy_from_slice(&data[first..first + count]);
@@ -571,11 +616,11 @@ where
                     Ok(panel)
                 }).collect::<Result<Vec<_>, SampledCycleError>>())
             };
-            let updates = if let Some((input, map)) = workspace.resident_family(family) {
-                compute(input, map, start)?
+            let updates = if let Some((input, _)) = workspace.resident_family(family) {
+                compute(input, start)?
             } else {
                 let input = workspace.read_family_window(family, start, count, &required)?;
-                compute(&input, &positions, 0)?
+                compute(&input, 0)?
             };
             if let Some((target, map)) = workspace.resident_family_mut(family) {
                 commit_resident_updates(pool, target, map, start, count, &updates)?;
@@ -953,16 +998,22 @@ where
             active_indices: snapshot.active_indices,
             diagonal,
             apply_pool,
+            application_schedules: Default::default(),
+            checkpoint_segments: None,
         })
     }
 
-    /// Persist the complete factor collection as an atomic JSON checkpoint.
+    /// Persist the complete factor collection in the configured atomic format.
+    /// JSON remains the default; segmented payloads are explicitly opt-in.
     /// The sample workspace remains a separate payload and is referenced by
     /// the streaming checkpoint metadata.
     pub fn save_snapshot(&self, path: impl AsRef<std::path::Path>) -> std::io::Result<()>
     where
         Item: Serialize,
     {
+        if segmented_checkpoints_requested()? {
+            return self.save_snapshot_segmented(path);
+        }
         CheckpointStore::new(path).write_payload(&FactorSnapshotRef {
             version: 1,
             dimension: self.dimension,
@@ -970,6 +1021,19 @@ where
             active_indices: &self.active_indices,
             diagonal: &self.diagonal,
         })
+    }
+
+    /// Write a typed immutable payload and an atomic, checksummed manifest.
+    pub fn save_snapshot_segmented(&self, path: impl AsRef<std::path::Path>) -> std::io::Result<()>
+    where Item: Serialize {
+        let path=path.as_ref();
+        let mut state=self.checkpoint_segments.clone().unwrap_or_default();
+        state.prepare(path)?;
+        let suffix=FactorSnapshotRef { version:1,dimension:self.dimension,
+            cycles:&self.cycles[state.cycles..],active_indices:&[],
+            diagonal:&self.diagonal[state.diagonal..] };
+        state.write(path,self.dimension,std::any::type_name::<Item>(),&self.active_indices,
+            self.cycles.len(),self.diagonal.len(),&suffix)
     }
 
     /// Restore a factor collection and recreate its apply pool.
@@ -980,10 +1044,11 @@ where
     where
         Item: DeserializeOwned,
     {
-        let snapshot = CheckpointStore::new(path)
-            .read_payload()
+        let (snapshot,segments) = read_factor_file::<Item>(path.as_ref())
             .map_err(|error| SampledCycleError::InvalidPlan(error.to_string()))?;
-        Self::from_snapshot(snapshot, rayon_threads)
+        let mut factors=Self::from_snapshot(snapshot, rayon_threads)?;
+        factors.checkpoint_segments=segments;
+        Ok(factors)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1205,6 +1270,8 @@ where
             active_indices,
             diagonal,
             apply_pool,
+            application_schedules: Default::default(),
+            checkpoint_segments: None,
         };
         let memory_after_factorization = process_memory_snapshot();
         let report = FactorizationReport {
@@ -1491,10 +1558,13 @@ where
         let mut active = vec![true; dimension];
         let mut cycles = Vec::new();
         let mut diagonal = Vec::new();
+        let mut checkpoint_segments = crate::factor_segments::State::default();
+        let use_segments = segmented_checkpoints_requested()
+            .map_err(|error| SampledCycleError::InvalidPlan(error.to_string()))?;
         let resume_next_level = if let Some((path, next_level_position)) = resume {
-            let snapshot = CheckpointStore::new(path)
-                .read_payload::<SampledMultilevelFactorizationSnapshot<Item>>()
+            let (snapshot,segments) = read_factor_file::<Item>(path)
                 .map_err(|error| SampledCycleError::InvalidPlan(error.to_string()))?;
+            checkpoint_segments=segments.unwrap_or_default();
             if snapshot.dimension != dimension {
                 return Err(SampledCycleError::InvalidPlan(format!(
                     "resume factor snapshot dimension {} differs from workspace dimension {}",
@@ -2309,17 +2379,20 @@ where
                         .unwrap_or("rsrs-checkpoint"),
                     planned_level.level
                 ));
-                let factor_store = CheckpointStore::new(&factor_path);
-                let factor_snapshot = FactorSnapshotRef {
-                    version: 1,
-                    dimension,
-                    cycles: &cycles,
-                    active_indices: &checkpoint.active_columns,
-                    diagonal: &diagonal,
+                let write_result = if use_segments {
+                    checkpoint_segments.prepare(&factor_path)
+                        .map_err(|error| SampledCycleError::InvalidPlan(error.to_string()))?;
+                    let suffix=FactorSnapshotRef { version:1,dimension,
+                        cycles:&cycles[checkpoint_segments.cycles..],active_indices:&[],
+                        diagonal:&diagonal[checkpoint_segments.diagonal..] };
+                    checkpoint_segments.write(&factor_path,dimension,std::any::type_name::<Item>(),
+                        &checkpoint.active_columns,cycles.len(),diagonal.len(),&suffix)
+                } else {
+                    CheckpointStore::new(&factor_path).write_payload(&FactorSnapshotRef {
+                        version:1,dimension,cycles:&cycles,
+                        active_indices:&checkpoint.active_columns,diagonal:&diagonal })
                 };
-                factor_store
-                    .write_payload(&factor_snapshot)
-                    .map_err(|error| {
+                write_result.map_err(|error| {
                         SampledCycleError::InvalidPlan(format!(
                             "failed to publish RSRS factor snapshot {}: {error}",
                             factor_path.display()
@@ -2513,6 +2586,8 @@ where
             active_indices,
             diagonal,
             apply_pool,
+            application_schedules: Default::default(),
+            checkpoint_segments: if use_segments {Some(checkpoint_segments)} else {None},
         };
         let memory_after_factorization = process_memory_snapshot();
         let adaptive_memory_target_bytes = memory_states
@@ -2613,7 +2688,8 @@ where
     /// Ranges of consecutive cycles belonging to one historical joint batch.
     /// Batch boundaries are part of the factorization: all IDs in a batch are
     /// applied before any LU factor from that batch.
-    fn joint_batch_ranges(&self) -> Vec<std::ops::Range<usize>> {
+    fn joint_batch_ranges(&self) -> &[std::ops::Range<usize>] {
+        self.application_schedules.batches.get_or_init(|| {
         let mut ranges = Vec::new();
         let mut first = 0;
         while first < self.cycles.len() {
@@ -2630,6 +2706,7 @@ where
             first = end;
         }
         ranges
+        }).as_slice()
     }
 
     /// Apply the factorized approximation or its inverse to one or more RHSs.
@@ -2672,7 +2749,7 @@ where
         let mut result = copy_matrix(input);
         let batches = self.joint_batch_ranges();
         if !inverse {
-            for batch in &batches {
+            for batch in batches {
                 self.apply_left_batch(
                     inverse,
                     &mut result,
@@ -2710,7 +2787,7 @@ where
                 )?;
             }
         } else {
-            for batch in &batches {
+            for batch in batches {
                 self.apply_left_batch(
                     inverse,
                     &mut result,
@@ -2764,11 +2841,12 @@ where
         Item: Send + Sync,
     {
         use rayon::prelude::*;
-        let input: &DynArray<Item, 2> = target;
         let jobs = batch.len();
-        let rhs = input.shape()[1];
-        let updates = self.apply_pool.install(|| {
-            self.cycles[batch]
+        let rhs = target.shape()[1];
+        let key = (batch.start, batch.end, factor as u8, mode as u8, inverse, false);
+        self.apply_pool.install(|| {
+            let input: &DynArray<Item, 2> = target;
+            let updates = self.cycles[batch]
                 .par_iter()
                 .map(|executed| {
                     let width = executed.cycle.skeleton_indices().len() + executed.cycle.redundant_indices().len();
@@ -2779,12 +2857,11 @@ where
                     CycleFactor::Upper => executed.cycle.upper_left_update(input, mode, inverse),
                 })
                 })
-                .collect::<Result<Vec<_>, _>>()
-        })?;
-        for update in updates {
-            commit_left_update(target, update);
-        }
-        Ok(())
+                .collect::<Result<Vec<_>, SampledCycleError>>()?;
+            crate::application_commit::left(&self.application_schedules, key, target, updates,
+                self.apply_pool.current_num_threads());
+            Ok(())
+        })
     }
 
     fn apply_diagonal_left(
@@ -2798,10 +2875,11 @@ where
         Item: Send + Sync,
     {
         use rayon::prelude::*;
-        let input: &DynArray<Item, 2> = target;
-        let rhs = input.shape()[1];
-        let updates = self.apply_pool.install(|| {
-            self.diagonal
+        let rhs = target.shape()[1];
+        let key = (0, 0, 3, mode as u8, inverse, false);
+        self.apply_pool.install(|| {
+            let input: &DynArray<Item, 2> = target;
+            let updates = self.diagonal
                 .par_iter()
                 .map(|block| {
                     let work = ((block.storage_bytes() as usize) / std::mem::size_of::<Item>()).saturating_mul(rhs);
@@ -2809,12 +2887,11 @@ where
                         .left_update(input, mode, inverse)
                         .map_err(|error| SampledCycleError::LinearAlgebra(error.to_string())))
                 })
-                .collect::<Result<Vec<_>, _>>()
-        })?;
-        for update in updates {
-            commit_left_update(target, update);
-        }
-        Ok(())
+                .collect::<Result<Vec<_>, SampledCycleError>>()?;
+            crate::application_commit::left(&self.application_schedules, key, target, updates,
+                self.apply_pool.current_num_threads());
+            Ok(())
+        })
     }
 
     fn apply_right(
@@ -2827,7 +2904,7 @@ where
     {
         let batches = self.joint_batch_ranges();
         if !inverse {
-            for batch in &batches {
+            for batch in batches {
                 self.apply_right_batch(
                     inverse,
                     result,
@@ -2865,7 +2942,7 @@ where
                 )?;
             }
         } else {
-            for batch in &batches {
+            for batch in batches {
                 self.apply_right_batch(
                     inverse,
                     result,
@@ -2919,11 +2996,12 @@ where
         Item: Send + Sync,
     {
         use rayon::prelude::*;
-        let input: &DynArray<Item, 2> = target;
         let jobs = batch.len();
-        let rhs = input.shape()[0];
-        let updates = self.apply_pool.install(|| {
-            self.cycles[batch]
+        let rhs = target.shape()[0];
+        let key = (batch.start, batch.end, factor as u8, mode as u8, inverse, true);
+        self.apply_pool.install(|| {
+            let input: &DynArray<Item, 2> = target;
+            let updates = self.cycles[batch]
                 .par_iter()
                 .map(|executed| {
                     let width = executed.cycle.skeleton_indices().len() + executed.cycle.redundant_indices().len();
@@ -2934,12 +3012,11 @@ where
                     CycleFactor::Upper => executed.cycle.upper_right_update(input, mode, inverse),
                 })
                 })
-                .collect::<Result<Vec<_>, _>>()
-        })?;
-        for update in updates {
-            commit_right_update(target, update);
-        }
-        Ok(())
+                .collect::<Result<Vec<_>, SampledCycleError>>()?;
+            crate::application_commit::right(&self.application_schedules, key, target, updates,
+                self.apply_pool.current_num_threads());
+            Ok(())
+        })
     }
 
     fn apply_diagonal_right(
@@ -2953,10 +3030,11 @@ where
         Item: Send + Sync,
     {
         use rayon::prelude::*;
-        let input: &DynArray<Item, 2> = target;
-        let rhs = input.shape()[0];
-        let updates = self.apply_pool.install(|| {
-            self.diagonal
+        let rhs = target.shape()[0];
+        let key = (0, 0, 3, mode as u8, inverse, true);
+        self.apply_pool.install(|| {
+            let input: &DynArray<Item, 2> = target;
+            let updates = self.diagonal
                 .par_iter()
                 .map(|block| {
                     let work = ((block.storage_bytes() as usize) / std::mem::size_of::<Item>()).saturating_mul(rhs);
@@ -2964,12 +3042,11 @@ where
                         .right_update(input, mode, inverse)
                         .map_err(|error| SampledCycleError::LinearAlgebra(error.to_string())))
                 })
-                .collect::<Result<Vec<_>, _>>()
-        })?;
-        for update in updates {
-            commit_right_update(target, update);
-        }
-        Ok(())
+                .collect::<Result<Vec<_>, SampledCycleError>>()?;
+            crate::application_commit::right(&self.application_schedules, key, target, updates,
+                self.apply_pool.current_num_threads());
+            Ok(())
+        })
     }
 }
 
@@ -3602,6 +3679,12 @@ mod tests {
         factors.save_snapshot(&snapshot_path).unwrap();
         let restored_from_disk =
             SampledMultilevelFactorization::load_snapshot(&snapshot_path, 2).unwrap();
+        let segmented_path = directory.path().join("factor-segmented.json");
+        factors.save_snapshot_segmented(&segmented_path).unwrap();
+        let (stored, _) = read_factor_file::<c64>(&segmented_path).unwrap();
+        assert_eq!(serde_json::to_value(&stored).unwrap(),
+            serde_json::to_value(factors.snapshot()).unwrap());
+        let segmented = SampledMultilevelFactorization::load_snapshot(&segmented_path,2).unwrap();
         for mode in [
             FactorMode::NoTrans,
             FactorMode::Transpose,
@@ -3611,6 +3694,7 @@ mod tests {
             let expected = factors.apply(&rhs, mode, false).unwrap();
             let actual = restored.apply(&rhs, mode, false).unwrap();
             let disk_actual = restored_from_disk.apply(&rhs, mode, false).unwrap();
+            let segmented_actual = segmented.apply(&rhs, mode, false).unwrap();
             for row in 0..n {
                 for column in 0..2 {
                     assert!(
@@ -3620,6 +3704,11 @@ mod tests {
                         RlstScalar::abs(expected[[row, column]] - disk_actual[[row, column]])
                             < 2.0e-9
                     );
+                    // LU snapshot restoration uses explicit dense matrices and inverses.
+                    // Compare identical restored paths exactly;
+                    // compare against the original factor to rounding tolerance.
+                    assert_eq!(actual[[row,column]],segmented_actual[[row,column]]);
+                    assert!(RlstScalar::abs(expected[[row,column]]-segmented_actual[[row,column]]) < 2.0e-9);
                 }
             }
         }

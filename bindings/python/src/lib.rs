@@ -1286,8 +1286,20 @@ binding!(
     any(feature = "hdf5-store")
 );
 
+#[pyfunction]
+fn factor_snapshot_formats() -> Vec<&'static str> {
+    vec!["json", "segments"]
+}
+
+#[pyfunction]
+fn application_commit_policies() -> Vec<&'static str> {
+    vec!["serial", "auto", "planned"]
+}
+
 #[pymodule]
 fn _bempp_rsrs(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_function(wrap_pyfunction!(factor_snapshot_formats, module)?)?;
+    module.add_function(wrap_pyfunction!(application_commit_policies, module)?)?;
     module.add_function(wrap_pyfunction!(generate_test_rows, module)?)?;
     module.add_function(wrap_pyfunction!(generate_test_entries, module)?)?;
     #[cfg(feature = "tetraleaf")]

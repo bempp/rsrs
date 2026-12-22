@@ -411,7 +411,7 @@ where
     // Preserve an experimental ablation for matched-layout benchmarks.
     // Read once per process; production calls do not repeatedly query the environment.
     static CHOLESKY_GRAM: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
-    let (lower, discard) = if method == RegularizedLeastSquaresMethod::Cholesky {
+    let (lower, _discard) = if method == RegularizedLeastSquaresMethod::Cholesky {
         *CHOLESKY_GRAM.get_or_init(|| match std::env::var("RSRS_EXPERIMENT_CHOLESKY_GRAM").as_deref() {
             Ok("upper-preserve") => (false, false),
             Ok("lower-preserve") => (true, false),
@@ -422,12 +422,10 @@ where
     // Cholesky consumes only the lower triangle, matching faer's native
     // column-major factorisation. Its opposite triangle is dead workspace.
     // Keep the established upper-triangle Gram path for LU.
-    let gram = if discard {
-        Item::hermitian_rank_k_discard_opposite_triangle
-    } else {
-        Item::hermitian_rank_k
-    };
-    gram(
+    // The published RLST pin provides the triangle-preserving rank-k API.
+    // Keep the same selected Gram triangle; the opposite triangle is unused
+    // by Cholesky. The discard-only experimental entry point is not published.
+    Item::hermitian_rank_k(
         if lower { UpLo::Lower } else { UpLo::Upper },
         TransMode::ConjTrans,
         columns,

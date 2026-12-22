@@ -43,6 +43,19 @@ except ImportError:
         raise ImportError("the native RSRS extension was not built with the tetraleaf feature")
 
 
+try:
+    from ._bempp_rsrs import application_commit_policies
+except ImportError:
+    def application_commit_policies():
+        return ["serial"]
+
+try:
+    from ._bempp_rsrs import factor_snapshot_formats
+except ImportError:
+    def factor_snapshot_formats():
+        return ["json"]
+
+
 from .samples import SampleBundle, SampleConvention
 
 

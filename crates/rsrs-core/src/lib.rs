@@ -17,6 +17,8 @@ pub mod sampled_multilevel;
 pub mod sampled_options;
 pub mod scheduling;
 pub mod streaming;
+mod factor_segments;
+mod application_commit;
 
 extern crate blas_src;
 extern crate lapack_src;
